@@ -1,0 +1,30 @@
+# Orca 작업 디렉터리 (워크스페이스 메타데이터)
+.orca/
+
+# .NET 빌드 산출물
+bin/
+obj/
+
+# 임시·백업 파일
+*.tmp
+*.bak
+*.bak*
+
+# 로컬 전용 설정 (실제 키·엔드포인트가 들어가므로 커밋하지 않는다)
+*.local.json
+tools/ops.local.json
+tools/*.local.psd1
+
+# tools/project-keys.ps1 은 공용 스크립트이므로 무시하지 않는다.
+# (위 tools/* 패턴은 *.local.json / *.local.psd1 만 지목하므로 이 파일은 추적된다.)
+
+# Unity 빌드 시 주입되는 런타임 설정 (package/Editor/LogKitBuildStep.cs 가 빌드 후 삭제)
+**/Assets/Resources/LogKitBuildConfig.json
+**/Assets/Resources/LogKitBuildConfig.json.meta
+**/Assets/Resources/LogKitBuildConfig.json*
+
+# IDE / OS
+.vs/
+*.user
+.DS_Store
+Thumbs.db

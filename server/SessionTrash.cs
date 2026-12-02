@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 
 namespace LogServer;
@@ -9,6 +10,7 @@ namespace LogServer;
 public sealed class SessionTrash
 {
     private const string ItemFile = "trash.json";
+    private static readonly UTF8Encoding _utf8NoBom = new(false);
     private static readonly JsonSerializerOptions _json = new(JsonSerializerDefaults.Web);
     private readonly ServerOptions _options;
     private readonly CsvSessionStore _store;
@@ -47,9 +49,9 @@ public sealed class SessionTrash
             Directory.CreateDirectory(dir);
             TrashItem item = new() { SessionId = sessionId, DeletedUtc = DateTime.UtcNow, Row = found?.Row };
             string itemPath = Path.Combine(dir, ItemFile);
-            File.WriteAllText(itemPath, JsonSerializer.Serialize(item, _json));
+            StorageFile.WriteAtomicText(itemPath, JsonSerializer.Serialize(item, _json), _utf8NoBom);
             item.Files = _store.MoveSessionFiles(sessionId, dir);
-            File.WriteAllText(itemPath, JsonSerializer.Serialize(item, _json));
+            StorageFile.WriteAtomicText(itemPath, JsonSerializer.Serialize(item, _json), _utf8NoBom);
             _summary.RemoveSession(sessionId);
             return true;
         }
@@ -174,7 +176,7 @@ public sealed class SessionTrash
 
         try
         {
-            return JsonSerializer.Deserialize<TrashItem>(File.ReadAllText(path), _json);
+            return JsonSerializer.Deserialize<TrashItem>(StorageFile.ReadText(path), _json);
         }
         catch (JsonException)
         {

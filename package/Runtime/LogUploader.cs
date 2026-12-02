@@ -20,6 +20,20 @@ namespace LogKit
         Rejected
     }
 
+    public readonly struct UploadOutcome
+    {
+        public readonly UploadResult result;
+        public readonly int statusCode;
+        public readonly string error;
+
+        internal UploadOutcome(UploadResult result, int statusCode, string error)
+        {
+            this.result = result;
+            this.statusCode = statusCode;
+            this.error = error;
+        }
+    }
+
     /// <summary>
     /// 로그 배치를 gzip으로 압축해 수신 서버로 전송하는 전송기다.
     /// 서버 주소, API 키, 타임아웃을 사용하며, 응답 상태에 따른 전송 결과를 반환한다.
@@ -43,14 +57,16 @@ namespace LogKit
         {
             _serverUrl = serverUrl;
             _apiKey = apiKey;
-            _timeoutMilliseconds = Math.Max(1, timeoutSeconds) * 1000;
+            _timeoutMilliseconds = Math.Min(int.MaxValue / 1000, Math.Max(1, timeoutSeconds)) * 1000;
         }
 
         /// <summary>
         /// 배치를 JSON으로 직렬화해 gzip 압축한 뒤 서버로 전송한다.
         /// batch를 사용하며, 2xx면 Success, 400·413이면 Rejected, 그 밖의 실패는 Failed를 반환한다.
         /// </summary>
-        public UploadResult Upload(UploadBatch batch)
+        public UploadResult Upload(UploadBatch batch) => UploadDetailed(batch).result;
+
+        public UploadOutcome UploadDetailed(UploadBatch batch)
         {
             try
             {
@@ -64,7 +80,7 @@ namespace LogKit
 
                 using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
                 {
-                    return Classify((int)response.StatusCode);
+                    return new UploadOutcome(Classify((int)response.StatusCode), (int)response.StatusCode, string.Empty);
                 }
             }
             catch (WebException exception) when (exception.Response is HttpWebResponse errorResponse)
@@ -72,12 +88,17 @@ namespace LogKit
                 // HttpWebRequest는 2xx가 아닌 응답을 예외로 던지므로 상태 코드를 여기서 꺼낸다.
                 using (errorResponse)
                 {
-                    return Classify((int)errorResponse.StatusCode);
+                    int status = (int)errorResponse.StatusCode;
+                    return new UploadOutcome(Classify(status), status, "HTTP " + status);
                 }
             }
-            catch
+            catch (WebException exception)
             {
-                return UploadResult.Failed;
+                return new UploadOutcome(UploadResult.Failed, 0, exception.Status.ToString());
+            }
+            catch (Exception exception)
+            {
+                return new UploadOutcome(UploadResult.Failed, 0, exception.GetType().Name);
             }
         }
 
@@ -104,6 +125,7 @@ namespace LogKit
             request.Headers.Add("X-Api-Key", _apiKey);
             request.ContentLength = bodyLength;
             request.Timeout = _timeoutMilliseconds;
+            request.ReadWriteTimeout = _timeoutMilliseconds;
             return request;
         }
 

@@ -5,10 +5,16 @@
 ```
 logkit/
 ├─ package/   유니티 패키지 (UPM). 다른 프로젝트에서 git URL로 설치한다.
-├─ server/                 공통 로그 수신 서버 (ASP.NET Core 8, 의존성 없음)
-│  └─ core/                수신·분석 서버가 함께 쓰는 저장 코어 (서브모듈 자리, 별도 저장소)
+├─ server/    공통 로그 수신 서버 (ASP.NET Core 8, 의존성 없음)
+│  ├─ core/   수신·분석 서버가 함께 쓰는 저장 코어
+│  ├─ deploy/ 상시 배포용 숨김 실행 런처·자동시작 등록 파일
+│  └─ tests/  서버 테스트 (xUnit)
+├─ tools/     운영 스크립트 (프로젝트 키 발급, 프로젝트 프로비저닝)
+├─ LogKit.sln
 └─ README.md
 ```
+
+`server/core/`는 지금은 이 저장소에서 직접 추적한다. 별도 저장소(`logkit-core`)로 떼어내 서브모듈로 두는 것이 목표다.
 
 ## 데이터 흐름
 
@@ -18,7 +24,7 @@ Play 중 수집 → 기록 워커가 로컬 JSONL에 덧붙임 → 전송 워커
 → 수신함 처리기가 쌓인 파일을 몰아서 파트 저장 → 세션마다 통합 CSV 재구성·월별 요약 재계산 한 번 + raw 보존
 (전송 실패 시 진행 위치를 남겨 다음 주기·다음 기동에 이어 보냄 — 같은 파트 재전송은 서버가 교체, 멱등)
 
-Count/Measure로 모은 플레이 지표(공격 횟수 등)는 배치와 함께 전송 → 세션·월 단위 집계 + 명중률 같은 파생 지표 자동 계산
+Count/Measure로 모은 플레이 지표(성공 횟수 등)는 배치와 함께 전송 → 세션·월 단위 집계 + 성공률 같은 파생 지표 자동 계산
 
 서버 브라우저(/) 열람 → 월별 세션 목록 · 항목 검색 · 지표 집계 · CSV/raw 내려받기 · 세션/월 삭제
 ```
@@ -28,10 +34,10 @@ Count/Measure로 모은 플레이 지표(공격 횟수 등)는 배치와 함께 
 Package Manager → `Add package from git URL`:
 
 ```
-https://github.com/Bo-sung/logkit.git?path=package#v0.6.0
+https://github.com/Bo-sung/logkit.git?path=package#v0.7.0
 ```
 
-- `#v0.6.0` 태그로 버전 고정을 권장한다. 최신이면 태그 부분을 생략한다.
+- `#v0.7.0` 태그로 버전 고정을 권장한다. 최신이면 태그 부분을 생략한다.
 - 오프라인 프로젝트는 `package/` 폴더를 대상 프로젝트의 `Packages/` 아래에 통째로 복사해도 된다(embedded package).
 
 ### 사용법
@@ -64,6 +70,7 @@ GameLogger.Measure("RunDuration", 5); // 값 기록(횟수 + 합계 → 평균 �
 | Retry Pending On Startup | true | 기동 시 미전송 파일 재전송 |
 | Request Timeout Seconds | 5 | HTTP 타임아웃 |
 
+- 키와 주소를 넣는 경로는 두 가지다. CI 빌드는 `LogKitBuildStep`이 빌드 단계에서 `LOGKIT_SERVER_URL`·`LOGKIT_UPLOAD_KEY` 환경 변수를 읽어 빌드에 주입하고(끝나면 임시 설정 파일을 지운다), 에디터 Play는 Inspector 값이나 `GameLogger.Configure(...)`를 쓴다. 빌드로 주입된 값은 Inspector·Configure 값이 비었을 때만 쓰인다.
 - 로컬 버퍼: `Application.persistentDataPath/Logs/{세션ID}.jsonl` + `{세션ID}.metrics.json` + `{세션ID}.progress.json`(보낸 위치). 마무리 전송 성공 시 함께 삭제
 - 세션당 기록 상한은 없다. 전송 워커는 진행 위치 뒤에 새로 쌓인 줄만 읽어 보내므로 세션이 길어도 한 번 전송 비용은 그 사이 쌓인 양에 비례한다.
 - 한 파트는 최대 20,000건 또는 항목 JSON 4MB(압축 전)로, 서버 본문 상한(기본 5MB gzip)을 넘지 않는다. 밀린 양이 많으면 여러 파트로 연달아 보낸다.
@@ -73,34 +80,51 @@ GameLogger.Measure("RunDuration", 5); // 값 기록(횟수 + 합계 → 평균 �
 
 ## 수신 서버 · 분석 서버 실행
 
-수신 서버(`server/`, 공통)와 게임별 분석 서버(별도 저장소, 예: GGGG 분석 서버)는 따로 실행한다. 분석 서버는 수신 서버의 내보내기 API를 주기적으로 읽어 세션을 자기 미러로 복사한다.
+수신 서버(`server/`, 공통)와 게임별 분석 서버(별도 저장소)는 따로 실행한다. 분석 서버는 수신 서버의 내보내기 API를 주기적으로 읽어 세션을 자기 미러로 복사한다.
 
 ```bash
 cd server
 dotnet run            # 수신 서버 http://0.0.0.0:5000, 데이터는 server/data/
 
-cd <GGGG 분석 서버 저장소>   # git clone --recurse-submodules 로 받는다
-dotnet run            # GGGG 분석 서버 http://0.0.0.0:5001, 미러는 저장소의 data/
+cd <분석 서버 저장소>   # 게임별 분석 서버는 별도 저장소에서 받는다
+dotnet run            # 분석 서버 http://0.0.0.0:5001, 미러는 저장소의 data/
 ```
 
-수신 서버 자세한 내용은 `server/README.md`, 분석 서버는 GGGG 분석 서버 저장소의 README를 본다.
+수신 서버 자세한 내용은 `server/README.md`, 분석 서버는 해당 저장소의 README를 본다.
+
+### 프로젝트 키 발급과 전달
+
+새 프로젝트는 수신 서버 PC에서 `tools/project-keys.ps1`로 업로드 키와 프로젝트 열람 키를 함께 발급한다. 계획만 보려면 `-Apply`를 뺀다.
+
+```powershell
+.\tools\project-keys.ps1 -Name sample_game -Apply             # 없는 키만 만든다. 기존 업로드 키는 유지
+.\tools\project-keys.ps1 -Name sample_game -RotateRead -Apply # 열람 키 재발급(예전 열람 키는 막힘)
+```
+
+결과는 `<SECRETS_DIR>\<프로젝트이름>.txt` 한 파일이다. 주소, `UPLOAD_KEY`(빌드·에디터 환경 변수), `READ_KEY`(GM 툴 입력), 환경 변수 설정 명령이 들어 있으니 이 파일을 프로젝트 담당자에게 그대로 전달한다. 운영자 PC로 가져올 때는 다음처럼 받는다(키가 터미널에 찍히지 않는다).
+
+```bash
+ssh -i ~/.ssh/<키파일> <OPERATOR_USER>@<LOG_SERVER_HOST> 'cat <SECRETS_DIR>/<프로젝트이름>.txt' > <프로젝트이름>-logkit.txt
+```
 
 설정은 `server/appsettings.json`:
 
 | 키 | 기본값 | 설명 |
 | --- | --- | --- |
 | Urls | `http://0.0.0.0:5000` | 대기 주소 |
-| ApiKey | `dev-log-key` | 관리 키. 삭제·복원 등 변경 호출에 쓴다 |
+| ApiKey | (비움 — 비어 있으면 /api 전체 401 거부; 다른 키와 중복 시 기동 거부; 기존 공유 키 운영 배포본은 업그레이드 전 키 교체 필요) | 관리 키. 삭제·복원 등 변경 호출에 쓴다 |
 | ReadApiKey · UploadApiKey | (비움) | 열람 키(GM 툴·분석 서버)와 업로드 키. 비우면 ApiKey를 쓴다 |
-| Projects | `{}` | 프로젝트 이름 → 업로드 키. 예: `{"gggg": "<키>", "poc_ts": "<키>"}`. 이 키로 올라온 로그는 해당 프로젝트 라벨을 받는다 |
+| Projects | `{}` | 프로젝트 이름 → 업로드 키. 예: `{"sample_game": "<키>", "project_b": "<키>"}`. 이 키로 올라온 로그는 해당 프로젝트 라벨을 받는다 |
+| ProjectReadKeys | `{}` | 프로젝트 이름 → 프로젝트 열람 키. GM 툴에서 그 프로젝트만 보인다(삭제 불가) |
 | DataPath | `data` | CSV·raw 저장 위치(프로세스 작업 디렉터리 기준, 절대 경로 권장) |
 | MaxBodyBytes | 5242880 | gzip 본문 상한(초과 413) |
+| MaxDecompressedBytes | 67108864 | 압축 해제 상한(64 MiB). 넘으면 202 응답 뒤 비동기로 `data/inbox/failed/`에 격리 |
 | KeepRawJsonl / RawRetentionDays | true / 90 | 원문 보존 여부와 기간 |
 | InboxProcessIntervalSeconds | 2 | 업로드가 오면 이만큼 더 기다렸다가 그사이 도착분까지 한 번에 처리 |
 
 ### 열람 — 대시보드와 API
 
-`http://서버주소/`를 열면 GM툴 형태의 열람 화면이 나온다(API 키 입력 필요). 월별 세션 목록, 레벨·카테고리·텍스트 검색, 항목 펼치기(메시지·데이터·스택), CSV/raw 내려받기, 세션·월 삭제를 지원한다. 버전·총기·가설·리플레이 통계는 게임별 분석 서버(GGGG 분석 서버, 기본 `http://localhost:5001`)에서 본다. 같은 기능은 전부 API로도 제공한다:
+`http://서버주소/`를 열면 GM툴 형태의 열람 화면이 나온다(API 키 입력 필요). 월별 세션 목록, 레벨·카테고리·텍스트 검색, 항목 펼치기(메시지·데이터·스택), CSV/raw 내려받기, 세션·월 삭제를 지원한다. 버전·총기·가설·리플레이 통계는 게임별 분석 서버(별도 저장소)에서 본다. 같은 기능은 전부 API로도 제공한다:
 
 | 엔드포인트 | 인증 | 설명 |
 | --- | --- | --- |
@@ -118,18 +142,18 @@ dotnet run            # GGGG 분석 서버 http://0.0.0.0:5001, 미러는 저장
 
 ```bash
 # 요약 열람
-curl -H "X-Api-Key: dev-log-key" http://localhost:5000/api/summary/2026-10.csv
+curl -H "X-Api-Key: $LOGKIT_READ_KEY" http://localhost:5000/api/summary/2026-10.csv
 
 # 오류·예외만 검색
-curl -H "X-Api-Key: dev-log-key" \
+curl -H "X-Api-Key: $LOGKIT_READ_KEY" \
   "http://localhost:5000/api/sessions/s1234abcd-2026101401?levels=Error,Exception&q=%EB%B3%B4%EC%8A%A4"
 ```
 
 ### 다른 PC에 상시 배포
 
-1. `dotnet publish -c Release -o publish` 후 `publish/`를 대상 PC로 복사(예: `C:\UnityCI\LogServer`).
+1. `dotnet publish -c Release -o publish` 후 `publish/`를 대상 PC의 설치 디렉터리(`<INSTALL_DIR>`)로 복사.
 2. `appsettings.json`의 `DataPath`를 절대 경로로 지정(작업 디렉터리 의존 제거).
-3. 자동시작: 시작 레지스트리(HKCU Run) 또는 예약 작업으로 `launch.vbs`(숨김 실행 런처, `server/deploy/` 참고)를 실행.
+3. 자동시작: 시작 레지스트리(HKCU Run) 또는 예약 작업으로 `launch.vbs`(숨김 실행 런처, `server/deploy/` 참고)를 실행. `server/deploy/logserver-autostart.reg`를 직접 쓸 때는 경로를 `<INSTALL_DIR>\\launch.vbs`처럼 역슬래시를 두 번 써서 적는다.
 4. 방화벽: 포트 5000 인바운드 허용 규칙 추가. **exe 최초 실행 시 Windows가 만드는 프로그램 단위 차단 규칙이 포트 허용보다 우선하므로, 접속이 안 되면 차단 규칙(LogServer) 존재 여부를 먼저 확인하고 제거한다.**
 
 ## 유의사항

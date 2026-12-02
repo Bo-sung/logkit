@@ -36,7 +36,7 @@ namespace LogKit
         private const int DEFAULT_FLUSH_TIMEOUT_MILLISECONDS = 3000;
         private const int PAUSE_FLUSH_TIMEOUT_MILLISECONDS = 1000;
 
-        private static readonly int MainThreadId = Thread.CurrentThread.ManagedThreadId;
+        private const int PRE_INIT_CAPACITY = 1000;
 
         [Header("서버 연결")]
         // 서버 연결 값이며 Inspector에서 덮어쓸 수 있다.
@@ -58,11 +58,15 @@ namespace LogKit
         [SerializeField] private bool _retryPendingOnStartup = true;
         [SerializeField] private int _requestTimeoutSeconds = 5;
 
-        private static GameLogger _instance;
-        private static bool _quitting;
+        private static volatile GameLogger _instance;
+        private static volatile bool _quitting;
 
         private static readonly object _configLock = new object();
         private static Overrides _overrides;
+        private static readonly Queue<(LogEntry entry, bool unity)> _preInitQueue = new Queue<(LogEntry, bool)>();
+        private static readonly Dictionary<string, MetricAccumulator> _preInitMetrics = new Dictionary<string, MetricAccumulator>();
+        private static int _missingKeyWarned;
+        private static int _authWarned;
 
         /// <summary>Configure로 넣은 기동 전 설정. 초기화 때 인스펙터 값 위에 덮어쓰고 비워진다.</summary>
         private sealed class Overrides
@@ -76,39 +80,87 @@ namespace LogKit
             public bool? RetryPendingOnStartup;
             public int? RequestTimeoutSeconds;
             public float? UploadIntervalSeconds;
+            public bool? FlushOnPause;
         }
 
         private readonly object _queueLock = new object();
         private readonly object _stateLock = new object();
         private readonly Queue<LogEntry> _queue = new Queue<LogEntry>();
         private readonly ConcurrentDictionary<string, MetricAccumulator> _metrics = new ConcurrentDictionary<string, MetricAccumulator>(StringComparer.Ordinal);
-        private LogUploader _uploader;
+        private volatile LogUploader _uploader;
+        // 여러 출처를 조합할 때 진단 창은 실제로 사용한 값 중 가장 우선순위가 높은 출처를 표시한다.
+        private enum ConfigSource { Default, BuildConfig, EditorEnv, EditorLocal, Inspector, Configure }
+        private ConfigSource _urlSource;
+        private ConfigSource _keySource;
+        private bool _uploadEnabled = true;
+        private int _metricsDirty;
+        private bool _sessionFileCreated;
+        private int _sentParts;
+        private int _lastHttpStatusCode;
+        private string _lastUploadStatus = "None";
+        private string _lastError = string.Empty;
+        private string _lastUploadUtc = string.Empty;
+        private volatile bool _captureActive;
         private LogFileWriter _writer;
         private string _logDirectory;
         private string _sessionId = string.Empty;
         private string _sessionStartedAtUtc = string.Empty;
         private LogSessionHeader _sessionHeader;
         private string _currentSceneName = string.Empty;
-        private bool _quitFlushTriggered;
+        private volatile bool _quitFlushTriggered;
         private bool _bootstrapped;
         private float _flushTimer;
 
         // 파일 기록은 워커 스레드가 담당한다. Update는 신호만 보내고 종료 경로에서만 동기로 마무리한다.
-        private AutoResetEvent _flushSignal;
+        private WorkerRun _workers;
         private Thread _writerThread;
-        private volatile bool _stopWriter;
 
         // 주기 전송은 별도 스레드가 맡아 네트워크 지연이 파일 기록을 막지 않게 한다.
         private LogShipper _shipper;
-        private AutoResetEvent _shipSignal;
-        private Thread _shipperThread;
-        private volatile bool _stopShipper;
+
+        // 재활성화 직전에 멈춘 전송이 아직 진행 중이어도 이전 워커는 다시 시작되지 않는다.
+        private sealed class WorkerRun
+        {
+            internal readonly object WriterSignal = new object();
+            internal readonly object ShipperSignal = new object();
+            internal volatile bool Stopped;
+
+            internal bool Wait(object signal, int milliseconds)
+            {
+                lock (signal)
+                {
+                    if (!Stopped) Monitor.Wait(signal, milliseconds);
+                    return !Stopped;
+                }
+            }
+
+            internal static void Signal(object signal)
+            {
+                lock (signal) Monitor.PulseAll(signal);
+            }
+        }
 
         /// <summary>지표 누적기. count는 Interlocked로, sum은 락으로 더한다.</summary>
         private sealed class MetricAccumulator
         {
             public long count;
             public double sum;
+        }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetStaticState()
+        {
+            lock (_configLock)
+            {
+                _instance = null;
+                _quitting = false;
+                _overrides = null;
+                _preInitQueue.Clear();
+                _preInitMetrics.Clear();
+                _missingKeyWarned = _authWarned = 0;
+            }
+            Application.logMessageReceivedThreaded -= CaptureUnityLog;
+            Application.logMessageReceivedThreaded += CaptureUnityLog;
         }
 
         /// <summary>
@@ -147,19 +199,19 @@ namespace LogKit
             bool? uploadOnQuit = null,
             bool? retryPendingOnStartup = null,
             int? requestTimeoutSeconds = null,
-            float? uploadIntervalSeconds = null)
+            float? uploadIntervalSeconds = null,
+            bool? flushOnPause = null)
         {
-            GameLogger logger = _instance;
-            if (logger != null)
-            {
-                logger.ApplyValues(developmentServerUrl, releaseServerUrl, apiKey, captureUnityLogs,
-                    flushIntervalSeconds, uploadOnQuit, retryPendingOnStartup, requestTimeoutSeconds, uploadIntervalSeconds);
-                logger.RebuildUploader();
-                return;
-            }
-
             lock (_configLock)
             {
+                GameLogger logger = _instance;
+                if (!ReferenceEquals(logger, null))
+                {
+                    logger.ApplyValues(developmentServerUrl, releaseServerUrl, apiKey, captureUnityLogs,
+                        flushIntervalSeconds, uploadOnQuit, retryPendingOnStartup, requestTimeoutSeconds, uploadIntervalSeconds, flushOnPause);
+                    logger.RebuildUploader();
+                    return;
+                }
                 if (_overrides == null)
                     _overrides = new Overrides();
                 if (developmentServerUrl != null) _overrides.DevelopmentServerUrl = developmentServerUrl;
@@ -171,7 +223,17 @@ namespace LogKit
                 if (retryPendingOnStartup.HasValue) _overrides.RetryPendingOnStartup = retryPendingOnStartup;
                 if (requestTimeoutSeconds.HasValue) _overrides.RequestTimeoutSeconds = requestTimeoutSeconds;
                 if (uploadIntervalSeconds.HasValue) _overrides.UploadIntervalSeconds = uploadIntervalSeconds;
+                if (flushOnPause.HasValue) _overrides.FlushOnPause = flushOnPause;
             }
+        }
+
+        // 이전 패키지를 참조해 컴파일한 DLL과 9개 매개변수 델리게이트도 기존 서명으로 연결된다.
+        public static void Configure(string developmentServerUrl, string releaseServerUrl, string apiKey,
+            bool? captureUnityLogs, float? flushIntervalSeconds, bool? uploadOnQuit, bool? retryPendingOnStartup,
+            int? requestTimeoutSeconds, float? uploadIntervalSeconds)
+        {
+            Configure(developmentServerUrl, releaseServerUrl, apiKey, captureUnityLogs, flushIntervalSeconds,
+                uploadOnQuit, retryPendingOnStartup, requestTimeoutSeconds, uploadIntervalSeconds, null);
         }
 
         /// <summary>
@@ -180,7 +242,7 @@ namespace LogKit
         /// </summary>
         private void ApplyValues(string developmentServerUrl, string releaseServerUrl, string apiKey,
             bool? captureUnityLogs, float? flushIntervalSeconds,
-            bool? uploadOnQuit, bool? retryPendingOnStartup, int? requestTimeoutSeconds, float? uploadIntervalSeconds)
+            bool? uploadOnQuit, bool? retryPendingOnStartup, int? requestTimeoutSeconds, float? uploadIntervalSeconds, bool? flushOnPause)
         {
             if (developmentServerUrl != null) _developmentServerUrl = developmentServerUrl;
             if (releaseServerUrl != null) _releaseServerUrl = releaseServerUrl;
@@ -191,6 +253,10 @@ namespace LogKit
             if (retryPendingOnStartup.HasValue) _retryPendingOnStartup = retryPendingOnStartup.Value;
             if (requestTimeoutSeconds.HasValue) _requestTimeoutSeconds = requestTimeoutSeconds.Value;
             if (uploadIntervalSeconds.HasValue) _uploadIntervalSeconds = uploadIntervalSeconds.Value;
+            if (flushOnPause.HasValue) _flushOnPause = flushOnPause.Value;
+            string url = SelectUrl(developmentServerUrl, releaseServerUrl);
+            if (url != null) _urlSource = string.IsNullOrWhiteSpace(url) ? ConfigSource.Default : ConfigSource.Configure;
+            if (apiKey != null) _keySource = string.IsNullOrWhiteSpace(apiKey) ? ConfigSource.Default : ConfigSource.Configure;
         }
 
         /// <summary>현재 필드 값으로 전송기를 다시 만든다. 설정 변경 후 호출한다.</summary>
@@ -198,8 +264,10 @@ namespace LogKit
         {
             lock (_stateLock)
             {
-                _uploader = new LogUploader(ResolveServerUrl(), _apiKey, _requestTimeoutSeconds);
+                _uploader = _uploadEnabled ? new LogUploader(ResolveServerUrl(), _apiKey, _requestTimeoutSeconds) : null;
             }
+            if (_uploadEnabled && string.IsNullOrWhiteSpace(_apiKey) && Interlocked.Exchange(ref _missingKeyWarned, 1) == 0)
+                Debug.LogWarning("[LogKit] 업로드 키가 비어 있습니다. Tools > LogKit > 설정 및 상태에서 업로드 키를 확인하세요.");
         }
 
         /// <summary>
@@ -212,16 +280,31 @@ namespace LogKit
             if (config == null)
                 return;
 
-            if (string.IsNullOrWhiteSpace(_apiKey) && !string.IsNullOrWhiteSpace(config.uploadKey))
-                _apiKey = config.uploadKey;
+            ApplyFallback(config.serverUrl, config.uploadKey, ConfigSource.BuildConfig);
+        }
 
-            if (!string.IsNullOrWhiteSpace(config.serverUrl))
+        private void ApplyFallback(string url, string key, ConfigSource source)
+        {
+            if (string.IsNullOrWhiteSpace(_apiKey) && !string.IsNullOrWhiteSpace(key))
             {
-                if (string.IsNullOrWhiteSpace(_developmentServerUrl) || _developmentServerUrl == DEFAULT_SERVER_URL)
-                    _developmentServerUrl = config.serverUrl;
-                if (string.IsNullOrWhiteSpace(_releaseServerUrl) || _releaseServerUrl == DEFAULT_SERVER_URL)
-                    _releaseServerUrl = config.serverUrl;
+                _apiKey = key;
+                _keySource = source;
             }
+            if (_urlSource == ConfigSource.Default && !string.IsNullOrWhiteSpace(url))
+            {
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+                _developmentServerUrl = url;
+#else
+                _releaseServerUrl = url;
+#endif
+                _urlSource = source;
+            }
+        }
+
+        private ConfigSource GetConfigSource()
+        {
+            ConfigSource source = _urlSource > _keySource ? _urlSource : _keySource;
+            return !_uploadEnabled && source < ConfigSource.EditorLocal ? ConfigSource.EditorLocal : source;
         }
 
         /// <summary>
@@ -230,18 +313,15 @@ namespace LogKit
         /// </summary>
         private void ConsumeStartupOverrides()
         {
-            lock (_configLock)
-            {
-                Overrides overrides = _overrides;
-                _overrides = null;
-                if (overrides == null)
-                    return;
+            Overrides overrides = _overrides;
+            _overrides = null;
+            if (overrides == null)
+                return;
 
-                ApplyValues(overrides.DevelopmentServerUrl, overrides.ReleaseServerUrl, overrides.ApiKey,
-                    overrides.CaptureUnityLogs, overrides.FlushIntervalSeconds,
-                    overrides.UploadOnQuit, overrides.RetryPendingOnStartup, overrides.RequestTimeoutSeconds,
-                    overrides.UploadIntervalSeconds);
-            }
+            ApplyValues(overrides.DevelopmentServerUrl, overrides.ReleaseServerUrl, overrides.ApiKey,
+                overrides.CaptureUnityLogs, overrides.FlushIntervalSeconds,
+                overrides.UploadOnQuit, overrides.RetryPendingOnStartup, overrides.RequestTimeoutSeconds,
+                overrides.UploadIntervalSeconds, overrides.FlushOnPause);
         }
 
         /// <summary>
@@ -262,6 +342,57 @@ namespace LogKit
         /// </summary>
         public static void Error(string category, string message) => EnqueueManual(LEVEL_ERROR, category, message, null, true);
 
+        public static void Info(string category, string message, object data) => Data(LEVEL_INFO, category, message, data);
+        public static void Warn(string category, string message, object data) => Data(LEVEL_WARNING, category, message, data);
+        public static void Error(string category, string message, object data) => Data(LEVEL_ERROR, category, message, data);
+        public static MeasureScopeToken MeasureScope(string key, bool milliseconds = true) => new MeasureScopeToken(key, milliseconds);
+        public static CategoryLogger For(string category) => new CategoryLogger(category);
+
+        public static LogKitStatusSnapshot GetStatusSnapshot()
+        {
+            lock (_configLock)
+            {
+                GameLogger logger = _instance;
+                if (ReferenceEquals(logger, null))
+                    return new LogKitStatusSnapshot
+                    {
+                        queuedEntries = _preInitQueue.Count, configSource = "Default", serverUrl = DEFAULT_SERVER_URL,
+                        lastUploadStatus = "None", sessionId = string.Empty, lastError = string.Empty,
+                        lastUploadUtc = string.Empty, logDirectory = string.Empty
+                    };
+                lock (logger._stateLock)
+                lock (logger._queueLock)
+                    return new LogKitStatusSnapshot
+                    {
+                        isInitialized = logger._bootstrapped, sessionId = logger._sessionId, serverUrl = logger.ResolveServerUrl(),
+                        configSource = logger.GetConfigSource().ToString(), hasApiKey = !string.IsNullOrWhiteSpace(logger._apiKey),
+                        uploadEnabled = logger._uploadEnabled, queuedEntries = logger._queue.Count, sentParts = logger._sentParts,
+                        lastHttpStatusCode = logger._lastHttpStatusCode,
+                        lastUploadStatus = logger._uploadEnabled ? logger._lastUploadStatus : "Disabled",
+                        lastError = logger._lastError, lastUploadUtc = logger._lastUploadUtc, logDirectory = logger._logDirectory
+                    };
+            }
+        }
+
+        private void RecordUpload(UploadOutcome outcome)
+        {
+            bool unauthorized = outcome.statusCode == 401 || outcome.statusCode == 403;
+            lock (_stateLock)
+            {
+                if (outcome.result == UploadResult.Success) _sentParts++;
+                _lastHttpStatusCode = outcome.statusCode;
+                _lastUploadStatus = unauthorized ? "Unauthorized" : outcome.result.ToString();
+                _lastError = outcome.error;
+                _lastUploadUtc = DateTime.UtcNow.ToString("o");
+            }
+            if (unauthorized && ReferenceEquals(_instance, this) && Interlocked.Exchange(ref _authWarned, 1) == 0)
+            {
+                string reason = outcome.statusCode == 401 ? "401: 업로드 키가 일치하지 않거나 서버 ApiKey가 비어 있습니다."
+                    : "403: 업로드 키 대신 열람 키를 사용했는지 확인하세요.";
+                Debug.LogWarning("[LogKit] " + reason + " Tools > LogKit > 설정 및 상태에서 업로드 키를 확인하세요.");
+            }
+        }
+
         /// <summary>
         /// 부가 데이터를 포함한 로그를 기록한다.
         /// level·category·message·data를 사용하며, data는 문자열 또는 JsonUtility로 직렬화 가능한 객체여야 한다.
@@ -281,12 +412,15 @@ namespace LogKit
         /// </summary>
         public static void Count(string key, long weight)
         {
-            GameLogger logger = _instance;
-            if (logger == null || string.IsNullOrEmpty(key) || weight <= 0)
+            if (string.IsNullOrEmpty(key) || weight <= 0)
+                return;
+            GameLogger logger = GetMetricLogger(key, weight, 0);
+            if (ReferenceEquals(logger, null) || logger._quitFlushTriggered)
                 return;
 
             MetricAccumulator accumulator = logger._metrics.GetOrAdd(key, _ => new MetricAccumulator());
             Interlocked.Add(ref accumulator.count, weight);
+            Interlocked.Exchange(ref logger._metricsDirty, 1);
         }
 
         /// <summary>
@@ -295,15 +429,36 @@ namespace LogKit
         /// </summary>
         public static void Measure(string key, double value)
         {
-            GameLogger logger = _instance;
-            if (logger == null || string.IsNullOrEmpty(key))
+            if (string.IsNullOrEmpty(key) || double.IsNaN(value) || double.IsInfinity(value))
+                return;
+            GameLogger logger = GetMetricLogger(key, 1, value);
+            if (ReferenceEquals(logger, null) || logger._quitFlushTriggered)
                 return;
 
             MetricAccumulator accumulator = logger._metrics.GetOrAdd(key, _ => new MetricAccumulator());
-            Interlocked.Increment(ref accumulator.count);
             lock (accumulator)
             {
+                Interlocked.Increment(ref accumulator.count);
                 accumulator.sum += value;
+            }
+            Interlocked.Exchange(ref logger._metricsDirty, 1);
+        }
+
+        private static GameLogger GetMetricLogger(string key, long count, double value)
+        {
+            GameLogger logger = _instance;
+            if (!ReferenceEquals(logger, null)) return logger;
+            lock (_configLock)
+            {
+                logger = _instance;
+                if (ReferenceEquals(logger, null) && !_quitting)
+                {
+                    if (!_preInitMetrics.TryGetValue(key, out MetricAccumulator accumulator))
+                        _preInitMetrics[key] = accumulator = new MetricAccumulator();
+                    accumulator.count += count;
+                    accumulator.sum += value;
+                }
+                return logger;
             }
         }
 
@@ -315,19 +470,15 @@ namespace LogKit
                 return;
             }
 
-            if (string.IsNullOrEmpty(_apiKey))
-            {
-                Debug.LogWarning("[LogKit] Api Key가 비어 있어 서버 업로드가 거부됩니다. 이 프로젝트의 업로드 키를 GameLogger의 Api Key에 넣으세요.");
-            }
-
-            _instance = this;
             DontDestroyOnLoad(gameObject);
             InitializeLogger();
         }
 
         void OnEnable()
         {
-            Application.logMessageReceivedThreaded += OnLogMessageReceived;
+            if (_instance != this || _quitFlushTriggered) return;
+            _captureActive = true;
+            StartWorkers();
             Application.wantsToQuit += OnWantsToQuit;
     #if UNITY_EDITOR
             EditorApplication.quitting += OnEditorQuitting;
@@ -336,13 +487,12 @@ namespace LogKit
 
         void OnDisable()
         {
-            Application.logMessageReceivedThreaded -= OnLogMessageReceived;
+            _captureActive = false;
             Application.wantsToQuit -= OnWantsToQuit;
     #if UNITY_EDITOR
             EditorApplication.quitting -= OnEditorQuitting;
     #endif
-            StopWriter(500);
-            StopShipper();
+            StopWorkers(500);
             // 종료 경로에서 이미 비우고 업로드를 시작했으면 다시 쓰지 않는다.
             // 업로드가 지운 지표 파일이 다시 만들어져 짝 없는 .metrics.json이 남는 것을 막는다.
             if (!_quitFlushTriggered)
@@ -360,11 +510,12 @@ namespace LogKit
                 return;
 
             _flushTimer = 0f;
-            _flushSignal?.Set();
+            if (_workers != null) WorkerRun.Signal(_workers.WriterSignal);
         }
 
         void OnApplicationQuit()
         {
+            if (_instance != this) return;
             _quitting = true;
             TriggerQuitFlush(FALLBACK_WAIT_MILLISECONDS);
         }
@@ -395,6 +546,7 @@ namespace LogKit
         /// </summary>
         private void FlushNowInternal(int timeoutMilliseconds)
         {
+            if (_quitFlushTriggered) return;
             FlushQueue();
 
             LogUploader uploader = _uploader;
@@ -423,7 +575,15 @@ namespace LogKit
         void OnDestroy()
         {
             if (_instance == this)
-                _instance = null;
+            {
+                if (!_quitFlushTriggered && _writer != null)
+                {
+                    _quitFlushTriggered = true;
+                    FlushQueue();
+                    _shipper.ReleaseWhenIdle(_writer);
+                }
+                lock (_configLock) _instance = null;
+            }
         }
 
         /// <summary>
@@ -434,7 +594,6 @@ namespace LogKit
         {
             if (_bootstrapped)
                 return;
-            _bootstrapped = true;
 
             _sessionId = CreateSessionId();
             _sessionStartedAtUtc = DateTime.UtcNow.ToString("o");
@@ -450,25 +609,54 @@ namespace LogKit
                 platform = Application.platform.ToString()
             };
             _logDirectory = Path.Combine(Application.persistentDataPath, LOG_DIRECTORY_NAME);
-            ConsumeStartupOverrides();
-            ApplyBuildConfig();
-            _uploader = new LogUploader(ResolveServerUrl(), _apiKey, _requestTimeoutSeconds);
-
             Scene activeScene = SceneManager.GetActiveScene();
             _currentSceneName = activeScene.IsValid() ? activeScene.name : string.Empty;
 
-            _flushSignal = new AutoResetEvent(false);
-            _stopWriter = false;
-            _writerThread = new Thread(WriterLoop) { IsBackground = true, Name = "LogKit.Writer" };
-            _writerThread.Start();
-
-            _shipper = new LogShipper(LogFileWriter.GetSessionFilePath(_logDirectory, _sessionId));
-            _shipSignal = new AutoResetEvent(false);
-            _stopShipper = false;
-            _shipperThread = new Thread(ShipperLoop) { IsBackground = true, Name = "LogKit.Shipper" };
-            _shipperThread.Start();
+            lock (_configLock)
+            {
+                if (ResolveServerUrl() != DEFAULT_SERVER_URL) _urlSource = ConfigSource.Inspector;
+                if (!string.IsNullOrWhiteSpace(_apiKey)) _keySource = ConfigSource.Inspector;
+                ConsumeStartupOverrides();
+#if UNITY_EDITOR
+                LogKitLocalConfig local = LogKitLocalConfig.Load();
+                if (local != null)
+                {
+                    _uploadEnabled = local.uploadInEditor;
+                    ApplyFallback(local.serverUrl, local.apiKey, ConfigSource.EditorLocal);
+                }
+                ApplyFallback(Environment.GetEnvironmentVariable("LOGKIT_SERVER_URL"),
+                    Environment.GetEnvironmentVariable("LOGKIT_UPLOAD_KEY"), ConfigSource.EditorEnv);
+#endif
+                ApplyBuildConfig();
+                _writer = new LogFileWriter(_logDirectory, _sessionId);
+                _shipper = new LogShipper(_writer.CurrentFilePath, RecordUpload);
+                while (_preInitQueue.Count > 0)
+                {
+                    var pending = _preInitQueue.Dequeue();
+                    if (pending.unity && !_captureUnityLogs) continue;
+                    pending.entry.scene = _currentSceneName;
+                    _queue.Enqueue(pending.entry);
+                }
+                foreach (var pair in _preInitMetrics) _metrics[pair.Key] = pair.Value;
+                if (_preInitMetrics.Count != 0) _metricsDirty = 1;
+                _preInitMetrics.Clear();
+                _bootstrapped = true;
+                _captureActive = isActiveAndEnabled;
+                _instance = this;
+                RebuildUploader();
+            }
 
             RetryPendingUploads();
+        }
+
+        private void StartWorkers()
+        {
+            if (_workers != null || !_bootstrapped) return;
+            WorkerRun run = _workers = new WorkerRun();
+            _writerThread = new Thread(() => WriterLoop(run)) { IsBackground = true, Name = "LogKit.Writer" };
+            _writerThread.Start();
+            if (_uploadEnabled)
+                new Thread(() => ShipperLoop(run)) { IsBackground = true, Name = "LogKit.Shipper" }.Start();
         }
 
         /// <summary>
@@ -483,9 +671,9 @@ namespace LogKit
             GameLogger candidate = FindFirstObjectByType<GameLogger>();
             if (candidate != null)
             {
-                _instance = candidate;
                 DontDestroyOnLoad(candidate.gameObject);
                 candidate.InitializeLogger();
+                if (candidate.isActiveAndEnabled) candidate.StartWorkers();
                 return;
             }
 
@@ -493,22 +681,22 @@ namespace LogKit
             host.AddComponent<GameLogger>();
         }
 
-        void OnLogMessageReceived(string condition, string stackTrace, LogType type)
+        private static void CaptureUnityLog(string condition, string stackTrace, LogType type)
         {
-            if (!_captureUnityLogs)
+            GameLogger logger = _instance;
+            if (_quitting || (!ReferenceEquals(logger, null) && (!logger._captureUnityLogs || !logger._captureActive)))
                 return;
 
             bool isError = type == LogType.Error || type == LogType.Assert || type == LogType.Exception;
-            Enqueue(new LogEntry
+            Submit(new LogEntry
             {
                 timestampUtc = DateTime.UtcNow.ToString("o"),
                 level = MapLevel(type),
                 category = UNITY_CATEGORY,
-                scene = GetCurrentSceneName(),
                 message = condition ?? string.Empty,
                 dataJson = string.Empty,
                 stackTrace = isError ? stackTrace ?? string.Empty : string.Empty
-            });
+            }, true);
         }
 
         private bool OnWantsToQuit()
@@ -526,14 +714,10 @@ namespace LogKit
 
         /// <summary>
         /// 수동 로그를 큐에 넣는다.
-        /// level·category·message·data·스택트레이스 캡처 여부를 사용하며, 인스턴스가 없으면 조용히 무시한다.
+        /// 초기화 전에는 첫 씬에서 발생한 항목을 임시 큐에 보관한다.
         /// </summary>
         private static void EnqueueManual(string level, string category, string message, object data, bool captureStackTrace)
         {
-            GameLogger logger = _instance;
-            if (logger == null)
-                return;
-
             string dataJson = string.Empty;
             if (data != null)
             {
@@ -548,31 +732,42 @@ namespace LogKit
                 }
             }
 
-            logger.Enqueue(new LogEntry
+            Submit(new LogEntry
             {
                 timestampUtc = DateTime.UtcNow.ToString("o"),
                 level = level,
                 category = string.IsNullOrEmpty(category) ? UNITY_CATEGORY : category,
-                scene = logger.GetCurrentSceneName(),
                 message = message ?? string.Empty,
                 dataJson = dataJson,
                 stackTrace = captureStackTrace ? Environment.StackTrace : string.Empty
-            });
+            }, false);
         }
 
         /// <summary>
         /// 로그 항목을 큐에 추가한다.
         /// entry를 사용하며, 세션당 기록량 상한은 없다. 종료 플러시 이후 항목은 버린다.
         /// </summary>
-        private void Enqueue(LogEntry entry)
+        private static void Submit(LogEntry entry, bool unity)
         {
-            if (_quitFlushTriggered)
-                return;
-
-            lock (_queueLock)
+            GameLogger logger = _instance;
+            if (ReferenceEquals(logger, null))
             {
-                _queue.Enqueue(entry);
+                lock (_configLock)
+                {
+                    logger = _instance;
+                    if (ReferenceEquals(logger, null))
+                    {
+                        if (_quitting) return;
+                        if (_preInitQueue.Count == PRE_INIT_CAPACITY) _preInitQueue.Dequeue();
+                        _preInitQueue.Enqueue((entry, unity));
+                        return;
+                    }
+                }
             }
+            if (unity && (!logger._captureActive || !logger._captureUnityLogs)) return;
+            entry.scene = logger._currentSceneName;
+            lock (logger._queueLock)
+                if (!logger._quitFlushTriggered) logger._queue.Enqueue(entry);
         }
 
         /// <summary>큐에 대기 중인 항목이 있는지 확인한다. 워커 종료 조건 판단에 쓴다.</summary>
@@ -605,74 +800,47 @@ namespace LogKit
         /// </summary>
         private void FlushQueue()
         {
-            AppendBatchSafely(DrainQueue());
-        }
-
-        /// <summary>
-        /// 항목 배치와 최신 지표 스냄샷을 파일에 기록한다.
-        /// 배치와 지표가 모두 비면 아무것도 하지 않고, 기록 실패는 삼켜 호출자를 멈추지 않는다.
-        /// 워커 스레드와 종료 경로가 함께 부르므로 파일 접근은 상태 락과 작성기 내부 락으로 직렬화한다.
-        /// </summary>
-        private void AppendBatchSafely(List<LogEntry> batch)
-        {
-            try
+            lock (_stateLock)
             {
-                MetricSample[] metrics = SnapshotMetrics();
-                if (batch.Count == 0 && metrics.Length == 0)
-                    return;
-
-                lock (_stateLock)
+                bool dirty = Interlocked.Exchange(ref _metricsDirty, 0) != 0;
+                if (!dirty && !HasQueuedEntries()) return;
+                try
                 {
                     EnsureSessionFile();
-                    if (batch.Count > 0)
-                        _writer.AppendEntries(batch);
-                    if (metrics.Length > 0)
-                        _writer.WriteMetrics(metrics);
+                    _writer.AppendEntries(DrainQueue());
+                    if (dirty) _writer.WriteMetrics(SnapshotMetrics());
                 }
-            }
-            catch
-            {
-                // 파일 기록 실패는 삼켜서 게임과 워커를 멈추지 않는다.
+                catch
+                {
+                    if (dirty) Interlocked.Exchange(ref _metricsDirty, 1);
+                }
             }
         }
 
         /// <summary>
         /// 파일 기록 워커 루프를 돈다.
-        /// 신호가 오면 큐를 비워 파일에 기록하고, 종료 요청 후 큐가 비면 스레드를 끝낸다.
+        /// 신호 또는 폴링 주기에 큐와 변경 지표를 기록한다. 종료 시 호출자가 마지막으로 비운다.
         /// </summary>
-        private void WriterLoop()
+        private void WriterLoop(WorkerRun run)
         {
-            while (true)
-            {
-                _flushSignal.WaitOne(WRITER_SIGNAL_POLL_MILLISECONDS);
-                List<LogEntry> batch = DrainQueue();
-                if (batch.Count > 0)
-                    AppendBatchSafely(batch);
-
-                if (_stopWriter && !HasQueuedEntries())
-                    break;
-            }
+            while (run.Wait(run.WriterSignal, WRITER_SIGNAL_POLL_MILLISECONDS))
+                FlushQueue();
         }
 
         /// <summary>
         /// 파일 기록 워커를 멈춘다.
         /// 대기 시간을 입력으로 사용하며, 종료 요청 후 큐가 빌 때까지 최대 그 시간만 기다린다.
         /// </summary>
-        private void StopWriter(int joinMilliseconds)
+        private void StopWorkers(int joinMilliseconds)
         {
-            Thread writerThread = _writerThread;
-            if (writerThread == null)
-                return;
-
-            _stopWriter = true;
-            _flushSignal?.Set();
-            try
-            {
-                writerThread.Join(joinMilliseconds);
-            }
-            catch
-            {
-            }
+            WorkerRun run = _workers;
+            if (run == null) return;
+            _workers = null;
+            run.Stopped = true;
+            WorkerRun.Signal(run.WriterSignal);
+            WorkerRun.Signal(run.ShipperSignal);
+            _writerThread.Join(joinMilliseconds);
+            _writerThread = null;
         }
 
         /// <summary>
@@ -680,37 +848,28 @@ namespace LogKit
         /// 전송 주기마다 현재 세션 파일에서 아직 보내지 않은 줄을 서버로 보낸다. 실패하면 다음 주기에 이어서 보낸다.
         /// 서버가 내용을 거부하면 이 세션의 주기 전송을 멈추고, 마무리는 종료 경로가 맡는다.
         /// </summary>
-        private void ShipperLoop()
+        private void ShipperLoop(WorkerRun run)
         {
-            while (!_stopShipper)
+            int authDelay = 0;
+            while (!run.Stopped)
             {
                 float interval = _uploadIntervalSeconds;
-                _shipSignal.WaitOne(interval > 0f ? (int)(interval * 1000f) : WRITER_SIGNAL_POLL_MILLISECONDS * 5);
-                if (_stopShipper)
-                    break;
-                if (interval <= 0f)
-                    continue;
+                int wait = interval > 0 ? (int)Math.Min(int.MaxValue, Math.Max(1, interval * 1000.0)) : 1000;
+                if (!run.Wait(run.ShipperSignal, authDelay > 0 ? authDelay : wait)) break;
+                if (_uploadIntervalSeconds <= 0f) continue;
 
                 try
                 {
-                    if (_shipper.Ship(_uploader, false, false) == ShipResult.Rejected)
+                    if (_shipper.Ship(_uploader, false, false, out int statusCode) == ShipResult.Rejected)
                         break;
+                    authDelay = statusCode == 401 || statusCode == 403
+                        ? (authDelay == 0 ? 5000 : Math.Min(60000, authDelay * 2)) : 0;
                 }
                 catch
                 {
                     // 전송 실패는 다음 주기에 다시 시도한다.
                 }
             }
-        }
-
-        /// <summary>
-        /// 주기 전송 워커를 멈춘다. 전송 중이면 기다리지 않는다.
-        /// 마무리 전송은 같은 LogShipper의 잠금을 잡으므로 진행 중인 주기 전송과 겹치지 않는다.
-        /// </summary>
-        private void StopShipper()
-        {
-            _stopShipper = true;
-            _shipSignal?.Set();
         }
 
         /// <summary>
@@ -745,12 +904,12 @@ namespace LogKit
         /// </summary>
         private void EnsureSessionFile()
         {
-            if (_writer != null)
+            if (_sessionFileCreated)
                 return;
 
             Directory.CreateDirectory(_logDirectory);
-            _writer = new LogFileWriter(_logDirectory, _sessionId);
             _writer.WriteSession(_sessionHeader);
+            _sessionFileCreated = true;
         }
 
         /// <summary>
@@ -763,11 +922,14 @@ namespace LogKit
                 return;
             _quitFlushTriggered = true;
 
-            StopWriter(QUIT_WRITER_JOIN_MILLISECONDS);
+            StopWorkers(QUIT_WRITER_JOIN_MILLISECONDS);
             FlushQueue();
-            StopShipper();
-            if (!_uploadOnQuit || _writer == null || _shipper == null)
+            if (_writer == null) return;
+            if (!_uploadEnabled || !_uploadOnQuit || !_sessionFileCreated)
+            {
+                _shipper.ReleaseWhenIdle(_writer);
                 return;
+            }
 
             StartUploadThread(new List<LogShipper> { _shipper }, true, waitMilliseconds);
         }
@@ -781,11 +943,17 @@ namespace LogKit
             if (!_retryPendingOnStartup)
                 return;
 
-            LogFileWriter.PruneExpiredFiles(_logDirectory, PENDING_RETENTION_DAYS);
-            List<LogShipper> shippers = new List<LogShipper>();
-            foreach (string path in LogFileWriter.GetUploadableFilePaths(_logDirectory, _sessionId))
-                shippers.Add(new LogShipper(path));
-            StartUploadThread(shippers, false, 0);
+            try
+            {
+                LogFileWriter.PruneExpiredFiles(_logDirectory, PENDING_RETENTION_DAYS);
+                if (!_uploadEnabled) return;
+                List<LogShipper> shippers = new List<LogShipper>();
+                foreach (string path in LogFileWriter.GetUploadableFilePaths(_logDirectory, _sessionId))
+                    shippers.Add(new LogShipper(path, RecordUpload));
+                StartUploadThread(shippers, false, 0);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
         /// <summary>
@@ -815,12 +983,18 @@ namespace LogKit
         /// 다 보냈으면 파일을 지우고, 서버가 거부했거나 읽을 수 없으면 corrupt로 격리하며,
         /// 통신이 실패하면 파일과 진행 위치를 남겨 다음 기동에 이어서 보낸다.
         /// </summary>
-        private static void FinishSessions(LogUploader uploader, List<LogShipper> shippers, bool endedCleanly)
+        private void FinishSessions(LogUploader uploader, List<LogShipper> shippers, bool endedCleanly)
         {
             foreach (LogShipper shipper in shippers)
             {
+                FileStream recoveryLock = null;
                 try
                 {
+                    if (!endedCleanly)
+                    {
+                        recoveryLock = LogFileWriter.TryAcquireSessionLock(shipper.FilePath);
+                        if (recoveryLock == null) continue;
+                    }
                     switch (shipper.Ship(uploader, true, endedCleanly))
                     {
                         case ShipResult.Sent:
@@ -835,6 +1009,11 @@ namespace LogKit
                 {
                     // 남은 파일은 다음 기동에 다시 시도된다.
                 }
+                finally
+                {
+                    if (endedCleanly) shipper.ReleaseWhenIdle(_writer);
+                    else LogFileWriter.ReleaseSessionLock(recoveryLock);
+                }
             }
         }
 
@@ -844,21 +1023,20 @@ namespace LogKit
         /// </summary>
         private string ResolveServerUrl()
         {
-            // 기본값을 릴리스 주소로 두고 개발 문맥에서만 덮어써 두 필드 모두 항상 사용된다.
-            string url = string.IsNullOrWhiteSpace(_releaseServerUrl) ? DEFAULT_SERVER_URL : _releaseServerUrl;
-    #if UNITY_EDITOR || DEVELOPMENT_BUILD
-            url = string.IsNullOrWhiteSpace(_developmentServerUrl) ? DEFAULT_SERVER_URL : _developmentServerUrl;
-    #endif
-            return url;
+            string url = SelectUrl(_developmentServerUrl, _releaseServerUrl);
+            return string.IsNullOrWhiteSpace(url) ? DEFAULT_SERVER_URL : url;
         }
 
         /// <summary>
-        /// 현재 씬 이름을 반환한다.
-        /// 워커 스레드에서도 안전하도록 Update에서 갱신한 캐시 값을 사용한다.
+        /// 에디터와 개발 빌드는 개발 주소를 사용한다.
         /// </summary>
-        private string GetCurrentSceneName()
+        private static string SelectUrl(string development, string release)
         {
-            return _currentSceneName;
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+            return development;
+#else
+            return release;
+#endif
         }
 
         /// <summary>

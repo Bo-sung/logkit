@@ -7,7 +7,7 @@
 Package Manager → `Add package from git URL`:
 
 ```
-https://github.com/Bo-sung/logkit.git?path=package#v0.6.0
+https://github.com/Bo-sung/logkit.git?path=package#v0.7.0
 ```
 
 ## 사용법
@@ -54,7 +54,43 @@ GameLogger.Measure("RunDuration", 5); // 값 기록(횟수 + 합계 → 평균 �
 - **범위**: 기본은 렌더러 경계(너무 큰 하늘·바닥 판은 `렌더러 최대 크기`로 제외) + 여백을 정사각형으로 맞춘 값. 맵에 맞지 않으면 **범위 직접 지정**.
 - **밝게 찍기**: 밤 조명 대신 평면 주변광과 위에서 비추는 임시 조명으로 찍고 안개를 끈 뒤 원래대로 되돌린다.
 - 결과는 프로젝트 루트의 `LogKitMaps/`(설정 가능)에 저장된다. 대시보드 리플레이 페이지의 **맵 배경 이미지 관리**에 PNG와 JSON을 올리거나,
-  **서버에 바로 올리기**를 켜고 분석 서버 주소(기본 `http://localhost:5001`)·API 키를 넣으면 찍자마자 `POST /api/maps/{씬}`으로 등록한다.
+  **서버에 바로 올리기**를 켜고 호환되는 분석 서버 주소(`http://` 또는 `https://` 절대 주소)와 API 키를 직접 넣으면 찍자마자 `POST /api/maps/{씬}`으로 등록한다.
+  API 키는 메모리에만 두며 에디터에 저장하지 않으므로 창을 닫으면 다시 입력해야 한다.
+
+## 에디터 로컬 설정 및 진단 창
+
+`Tools > LogKit > 설정 및 상태` 창에서 서버 주소·키 입력부터 전송 상태 확인까지 에디터에서 끝낼 수 있다.
+
+- **인계 파일 불러오기/붙여넣기**: 운영자가 준 `<프로젝트>.txt` 인계 파일을 불러오거나 내용을 붙여넣으면 URL과 `UPLOAD_KEY`가 자동으로 채워진다.
+- **저장 위치**: 입력한 설정은 `UserSettings/LogKitLocal.json`에 저장되고 이 파일은 Git에서 자동 제외된다. 씬이나 프리팹에 키를 커밋할 필요가 없다.
+- **에디터 Play 시 서버 업로드 허용**: 토글을 켜야 에디터 Play 로그가 서버로 올라간다. `/health` 연결 테스트로 서버 도달 여부를 먼저 확인할 수 있다.
+- **진단 정보**: 실시간 세션·전송 상태, 즉시 전송(`FlushNow`), 로그 폴더 열기, GM 툴 바로 열기를 지원한다.
+- **환경변수**: 에디터 Play에서도 `LOGKIT_SERVER_URL`과 `LOGKIT_UPLOAD_KEY`를 읽는다. 우선순위는 Inspector/`Configure` > `UserSettings/LogKitLocal.json` > 에디터 환경변수 > `LogKitBuildConfig` 순이다.
+
+## 편의 API
+
+```csharp
+// 구간 소요 시간 자동 측정 — using 블록을 벗어날 때 걸린 시간(ms)을 기록한다
+using (GameLogger.MeasureScope("StageLoad"))
+{
+    // ... 스테이지 로딩
+}
+
+// 카테고리 고정 경량 로거
+var log = GameLogger.For("Combat");
+log.Info("보스 격파");
+
+// 데이터 오버로드 — 구조화된 payload를 함께 보낸다
+GameLogger.Info("Run", "런 종료", payloadObj);
+GameLogger.Warn("System", "메모리 부족", payloadObj);
+GameLogger.Error("Combat", "예외 발생", payloadObj);
+```
+
+## Unity 6 개발 환경 지원
+
+- Enter Play Mode Options(Domain Reload OFF)에서도 동작한다. 정적 상태를 재초기화하고 이전 세션의 잔여 큐를 이어서 보낸다.
+- 첫 씬의 `Awake`/`OnEnable`에서 남긴 로그도 유실되지 않는다.
+- 에디터와 빌드, MPPM 등 여러 프로세스가 같은 로그 폴더를 쓸 때 세션 잠금(`.lock`)으로 서로 덮어쓰지 않는다.
 
 ## 빌드 계약 (CI)
 

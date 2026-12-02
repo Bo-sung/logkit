@@ -2,7 +2,7 @@
 
   <!--
     공통 로그 수신 서버(ingest). 업로드 수신·저장·GM툴 열람·휴지통·분석 서버용 내보내기 API를 담당한다.
-    저장 코드는 core/LogKit.Core 프로젝트를 쓴다. 게임별 분석 서버는 별도 저장소(GGGG 분석 서버)에서 관리한다.
+    저장 코드는 core/LogKit.Core 프로젝트를 쓴다. 게임별 분석 서버는 별도 저장소의 일반 분석 서버에서 관리한다.
   -->
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
@@ -10,6 +10,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>LogServer</RootNamespace>
     <AssemblyName>LogServer</AssemblyName>
+    <!-- 단위 테스트(server/tests)는 별도 프로젝트이므로 기본 항목(소스·콘텐츠·obj)에서 제외한다 -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests/**</DefaultItemExcludes>
     <!-- 워크스테이션 GC를 쓴다. 서버 GC는 스레드를 코어에 고정해, 다른 프로세스가 그 코어를 점유하면 프로세스 전체가 수십 초씩 멈춘다. -->
     <ServerGarbageCollection>false</ServerGarbageCollection>
   </PropertyGroup>
@@ -19,6 +21,11 @@
     <Compile Remove="core/**" />
     <Content Remove="core/**" />
     <None Remove="core/**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 내부형·내부 멤버는 단위 테스트 어셈블리에만 공개한다 -->
+    <InternalsVisibleTo Include="LogKit.Tests" />
   </ItemGroup>
 
   <ItemGroup>

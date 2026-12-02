@@ -12,7 +12,7 @@ namespace LogKit
     /// 세션 로그를 JSONL 파일로 기록한다. 업로드용 읽기는 SessionFileReader가 맡는다.
     /// 로그 디렉터리와 세션 ID를 사용하며, 파일 생성·추가·지표 파일 기록·pending 및 corrupt 전환을 담당한다.
     /// </summary>
-    public class LogFileWriter
+    public class LogFileWriter : IDisposable
     {
         private const string FILE_EXTENSION = ".jsonl";
         /// <summary>구버전이 전송 실패 파일에 붙이던 접미사. 남은 파일을 계속 재전송하려고 인식만 한다.</summary>
@@ -22,6 +22,7 @@ namespace LogKit
         private const string PROGRESS_SUFFIX = ".progress.json";
 
         private readonly string _filePath;
+        private FileStream _sessionLock;
         private readonly object _writeLock = new object();
 
         public string CurrentFilePath => _filePath;
@@ -36,7 +37,65 @@ namespace LogKit
         public LogFileWriter(string logDirectory, string sessionId)
         {
             _filePath = GetSessionFilePath(logDirectory, sessionId);
+            _sessionLock = TryAcquireSessionLock(_filePath);
         }
+
+        internal static FileStream TryAcquireSessionLock(string filePath)
+        {
+            try
+            {
+                string lockPath = GetBasePath(filePath) + ".lock";
+                string directory = Path.GetDirectoryName(lockPath);
+                if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+                return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+
+        public static bool IsSessionLocked(string logFilePath)
+        {
+            string lockPath = GetBasePath(logFilePath) + ".lock";
+            try
+            {
+                using (new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                    return false;
+            }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+            catch (IOException) { return true; }
+            catch (UnauthorizedAccessException) { return true; }
+        }
+
+        internal static void ReleaseSessionLock(FileStream handle)
+        {
+            if (handle == null) return;
+            string path = handle.Name;
+            // Unix에서는 점유한 파일을 먼저 unlink해 다음 점유자의 잠금 파일을 지우는 경합을 막는다.
+            // Windows에서는 FileShare.None 핸들을 닫은 뒤에 삭제해야 한다.
+            try
+            {
+                if (Path.DirectorySeparatorChar == '/')
+                    TryDeleteFile(path);
+            }
+            finally
+            {
+                handle.Dispose();
+            }
+            if (Path.DirectorySeparatorChar != '/')
+                TryDeleteFile(path);
+        }
+
+        public void ReleaseLock()
+        {
+            lock (_writeLock)
+            {
+                ReleaseSessionLock(_sessionLock);
+                _sessionLock = null;
+            }
+        }
+
+        public void Dispose() => ReleaseLock();
 
         /// <summary>세션 ID에 대응하는 세션 로그 파일 경로를 돌려준다.</summary>
         public static string GetSessionFilePath(string logDirectory, string sessionId)
@@ -112,13 +171,14 @@ namespace LogKit
             string currentFileName = currentSessionId + FILE_EXTENSION;
             foreach (string path in Directory.GetFiles(logDirectory, "*" + FILE_EXTENSION))
             {
-                if (Path.GetFileName(path) == currentFileName)
+                if (Path.GetFileName(path) == currentFileName || IsSessionLocked(path))
                     continue;
                 paths.Add(path);
             }
 
             foreach (string path in Directory.GetFiles(logDirectory, "*" + FILE_EXTENSION + PENDING_SUFFIX))
-                paths.Add(path);
+                if (Path.GetFileName(path) != currentFileName + PENDING_SUFFIX && !IsSessionLocked(path))
+                    paths.Add(path);
 
             return paths;
         }
@@ -210,16 +270,27 @@ namespace LogKit
                 "*" + METRICS_SUFFIX,
                 "*" + PROGRESS_SUFFIX,
                 "*" + METRICS_SUFFIX + PENDING_SUFFIX,
+                "*.corrupt",
+                "*.tmp",
+                "*.lock",
             };
             foreach (string searchPattern in searchPatterns)
             {
                 foreach (string path in Directory.GetFiles(logDirectory, searchPattern))
                 {
-                    if (File.GetLastWriteTimeUtc(path) >= threshold)
+                    if (File.GetLastWriteTimeUtc(path) >= threshold || IsSessionLocked(GetSessionPathForArtifact(path)))
                         continue;
                     TryDeleteFile(path);
                 }
             }
+        }
+
+        private static string GetSessionPathForArtifact(string path)
+        {
+            foreach (string suffix in new[] { ".tmp", CORRUPT_SUFFIX, PENDING_SUFFIX, METRICS_SUFFIX, PROGRESS_SUFFIX, ".lock" })
+                if (path.EndsWith(suffix, StringComparison.Ordinal))
+                    path = path.Substring(0, path.Length - suffix.Length);
+            return path;
         }
 
         /// <summary>

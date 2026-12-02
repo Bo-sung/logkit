@@ -194,9 +194,6 @@ nav.pages b { color: var(--text); font-weight: 600; }
 const $ = (id) => document.getElementById(id);
 const KEY_STORE = "logkit.key";
 const VER_STORE = "logkit.sessions.version";
-// 세션 화면에서 숨기는 지표 키(쓰지 않는 스캔·소리 발생원 계측)
-const HIDDEN_METRICS = new Set(["Scan", "ScanUsed", "SoundSource", "SoundSourceAccessed"]);
-const shownMetrics = (list) => (list || []).filter((m) => !HIDDEN_METRICS.has(m.key));
 const LIMIT = 500;
 const PROJECT_STORE = "logkit.gm.project";
 const state = { month: null, session: null, offset: 0, matched: 0, version: "", project: "" };
@@ -217,6 +214,7 @@ async function api(path, opts = {}) {
   opts.headers = Object.assign({ "X-Api-Key": getKey() }, opts.headers || {});
   const res = await fetch(path, opts);
   if (res.status === 401) throw new Error("인증 실패 — API 키를 확인하세요");
+  if (res.status === 403) throw new Error("권한 없음 — 이 키로는 할 수 없는 작업입니다 (업로드 키는 GM 툴에 쓸 수 없습니다)");
   if (!res.ok) throw new Error("HTTP " + res.status + " " + (await res.text()).slice(0, 120));
   return res;
 }
@@ -262,7 +260,7 @@ async function loadMonthMetrics() {
   for (const d of data.derived) {
     html += '<span class="chip rate"><b>' + esc(d.name) + "</b> " + rateText(d) + "</span>";
   }
-  for (const m of shownMetrics(data.metrics).slice(0, 12)) {
+  for (const m of (data.metrics || []).slice(0, 12)) {
     html += '<span class="chip"><b>' + esc(m.key) + "</b> " + num(m.count) + "회"
       + (m.sum ? " · 합계 " + fmtNum(m.sum) : "") + "</span>";
   }
@@ -275,10 +273,15 @@ async function loadProjects() {
   const data = await (await api("/api/projects")).json();
   const sel = $("project");
   sel.innerHTML = "";
-  const all = document.createElement("option");
-  all.value = "";
-  all.textContent = "전체 프로젝트";
-  sel.appendChild(all);
+  // 프로젝트 열람 키는 자기 프로젝트만 볼 수 있으므로 "전체"를 두지 않는다
+  if (data.scope) {
+    state.project = data.scope;
+  } else {
+    const all = document.createElement("option");
+    all.value = "";
+    all.textContent = "전체 프로젝트";
+    sel.appendChild(all);
+  }
   for (const p of data.projects) {
     const o = document.createElement("option");
     o.value = p.name;
@@ -420,7 +423,7 @@ async function loadDetail() {
     metricsHtml += '<div class="row">' + data.derived.map((d) =>
       '<span class="chip rate"><b>' + esc(d.name) + "</b> " + rateText(d) + '</span>').join("") + "</div>";
   }
-  const metrics = shownMetrics(data.metrics);
+  const metrics = data.metrics || [];
   if (metrics.length) {
     let rows = "";
     for (const m of metrics) {

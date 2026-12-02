@@ -1,6 +1,8 @@
 using System;
 using UnityEngine;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("LogKit.Editor")]
+
 namespace LogKit
 {
     /// <summary>

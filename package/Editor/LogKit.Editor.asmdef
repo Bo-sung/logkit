@@ -1,7 +1,9 @@
 {
     "name": "LogKit.Editor",
     "rootNamespace": "LogKit.EditorTools",
-    "references": [],
+    "references": [
+        "LogKit.Runtime"
+    ],
     "includePlatforms": [
         "Editor"
     ],

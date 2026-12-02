@@ -33,8 +33,8 @@ namespace LogKit.EditorTools
         [SerializeField] private float _minZ = -50f;
         [SerializeField] private float _maxZ = 50f;
         [SerializeField] private string _outputFolder = "LogKitMaps";
-        [SerializeField] private string _serverUrl = "http://localhost:5001";
-        [SerializeField] private string _apiKey = string.Empty;
+        [SerializeField] private string _serverUrl = string.Empty;
+        private string _apiKey = string.Empty;
         [SerializeField] private bool _upload;
 
         private Vector2 _scroll;
@@ -52,8 +52,8 @@ namespace LogKit.EditorTools
             _brighten = EditorPrefs.GetBool(Prefix + "brighten", _brighten);
             _outputFolder = EditorPrefs.GetString(Prefix + "outputFolder", _outputFolder);
             _serverUrl = EditorPrefs.GetString(Prefix + "serverUrl", _serverUrl);
-            _apiKey = EditorPrefs.GetString(Prefix + "apiKey", _apiKey);
             _upload = EditorPrefs.GetBool(Prefix + "upload", _upload);
+            EditorPrefs.DeleteKey(Prefix + "apiKey");
         }
 
         private void OnDisable()
@@ -65,8 +65,8 @@ namespace LogKit.EditorTools
             EditorPrefs.SetBool(Prefix + "brighten", _brighten);
             EditorPrefs.SetString(Prefix + "outputFolder", _outputFolder);
             EditorPrefs.SetString(Prefix + "serverUrl", _serverUrl);
-            EditorPrefs.SetString(Prefix + "apiKey", _apiKey);
             EditorPrefs.SetBool(Prefix + "upload", _upload);
+            EditorPrefs.DeleteKey(Prefix + "apiKey");
         }
 
         private void OnGUI()
@@ -99,7 +99,13 @@ namespace LogKit.EditorTools
             if (_upload)
             {
                 _serverUrl = EditorGUILayout.TextField("분석 서버 주소", _serverUrl);
-                _apiKey = EditorGUILayout.TextField("API 키", _apiKey);
+                _apiKey = EditorGUILayout.PasswordField("API 키", _apiKey);
+                if (!IsServerUrlValid())
+                {
+                    EditorGUILayout.HelpBox("분석 서버 주소는 http:// 또는 https://로 시작하는 절대 주소여야 합니다.", MessageType.Warning);
+                }
+
+                EditorGUILayout.HelpBox("API 키는 메모리에만 두고 에디터에 저장하지 않습니다. 창을 닫으면 다시 입력해야 합니다.", MessageType.None);
             }
 
             EditorGUILayout.Space();
@@ -171,18 +177,41 @@ namespace LogKit.EditorTools
             string pngPath = Path.Combine(folder, scene.name + ".png");
             string jsonPath = Path.Combine(folder, scene.name + ".json");
             File.WriteAllBytes(pngPath, png);
-            string json = string.Format(CultureInfo.InvariantCulture,
-                "{{\"scene\":\"{0}\",\"minX\":{1},\"maxX\":{2},\"minZ\":{3},\"maxZ\":{4},\"cutHeight\":{5},\"resolution\":{6},\"source\":\"unity-capture\"}}",
-                scene.name, minX, maxX, minZ, maxZ, _cutHeight, _resolution);
+            string sceneName = scene.name;
+            string json = BuildBoundsJson(sceneName, minX, maxX, minZ, maxZ, _cutHeight, _resolution);
             File.WriteAllText(jsonPath, json, new UTF8Encoding(false));
             _log += string.Format(CultureInfo.InvariantCulture, "{0}: X {1:0.#}~{2:0.#}, Z {3:0.#}~{4:0.#} → {5}\n", scene.name, minX, maxX, minZ, maxZ, pngPath);
 
             if (_upload)
             {
-                _log += scene.name + ": " + Upload(scene.name, png, json) + "\n";
+                if (!IsServerUrlValid())
+                {
+                    _log += scene.name + ": 분석 서버 주소가 올바르지 않아 업로드를 건너뜁니다(http:// 또는 https:// 절대 주소 필요).\n";
+                }
+                else
+                {
+                    _log += scene.name + ": " + Upload(scene.name, png, json) + "\n";
+                }
             }
 
             Repaint();
+        }
+
+        /// <summary>저장 파일과 업로드가 똑같은 JSON을 쓰도록 범위 메타데이터를 직렬화한다. 씬 이름의 따옴표·역슬래시·개행도 안전하게 이스케이프된다.</summary>
+        private static string BuildBoundsJson(string scene, float minX, float maxX, float minZ, float maxZ, float cutHeight, int resolution)
+        {
+            MapBoundsMetadata metadata = new MapBoundsMetadata
+            {
+                scene = scene ?? string.Empty,
+                minX = minX,
+                maxX = maxX,
+                minZ = minZ,
+                maxZ = maxZ,
+                cutHeight = cutHeight,
+                resolution = resolution,
+                source = "unity-capture",
+            };
+            return JsonUtility.ToJson(metadata, true);
         }
 
         /// <summary>찍을 정사각형 범위. 직접 지정이 아니면 너무 큰 렌더러를 뺀 렌더러 경계의 X·Z 범위에 여백을 더해 긴 변으로 맞춘다.</summary>
@@ -252,6 +281,8 @@ namespace LogKit.EditorTools
             var cameraObject = new GameObject("LogKit Top View Camera") { hideFlags = HideFlags.HideAndDontSave };
             var lightObject = _brighten ? new GameObject("LogKit Top View Light") { hideFlags = HideFlags.HideAndDontSave } : null;
             var rt = new RenderTexture(_resolution, _resolution, 24, RenderTextureFormat.ARGB32) { antiAliasing = 4 };
+            RenderTexture previousActive = RenderTexture.active;
+            Texture2D texture = null;
             AmbientMode ambientMode = RenderSettings.ambientMode;
             Color ambientLight = RenderSettings.ambientLight;
             bool fog = RenderSettings.fog;
@@ -290,18 +321,20 @@ namespace LogKit.EditorTools
                     camera.Render();
                 }
 
-                RenderTexture previous = RenderTexture.active;
                 RenderTexture.active = rt;
-                var texture = new Texture2D(_resolution, _resolution, TextureFormat.RGB24, false);
+                texture = new Texture2D(_resolution, _resolution, TextureFormat.RGB24, false);
                 texture.ReadPixels(new Rect(0, 0, _resolution, _resolution), 0, 0);
                 texture.Apply();
-                RenderTexture.active = previous;
-                byte[] png = texture.EncodeToPNG();
-                DestroyImmediate(texture);
-                return png;
+                return texture.EncodeToPNG();
             }
             finally
             {
+                RenderTexture.active = previousActive;
+                if (texture != null)
+                {
+                    DestroyImmediate(texture);
+                }
+
                 RenderSettings.ambientMode = ambientMode;
                 RenderSettings.ambientLight = ambientLight;
                 RenderSettings.fog = fog;
@@ -316,7 +349,14 @@ namespace LogKit.EditorTools
             }
         }
 
-        /// <summary>분석 서버(GGGG)의 POST /api/maps/{scene}에 이미지와 범위 JSON을 올린다. 등록 엔드포인트와 필드는 와이어 호환 유지.</summary>
+        /// <summary>업로드할 때만 분석 서버 주소가 http:// 또는 https:// 절대 URI인지 확인한다.</summary>
+        private bool IsServerUrlValid()
+        {
+            return Uri.TryCreate(_serverUrl, UriKind.Absolute, out Uri uri) &&
+                (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
+        }
+
+        /// <summary>호환되는 분석 서버의 POST /api/maps/{scene}에 이미지와 범위 JSON을 올린다. 등록 엔드포인트와 필드는 와이어 호환 유지.</summary>
         private string Upload(string scene, byte[] png, string json)
         {
             var form = new List<IMultipartFormSection>
@@ -340,6 +380,19 @@ namespace LogKit.EditorTools
             }
 
             return request.result == UnityWebRequest.Result.Success ? "서버에 올림" : "업로드 실패 " + request.responseCode + " " + request.downloadHandler.text;
+        }
+
+        [Serializable]
+        private sealed class MapBoundsMetadata
+        {
+            public string scene;
+            public float minX;
+            public float maxX;
+            public float minZ;
+            public float maxZ;
+            public float cutHeight;
+            public int resolution;
+            public string source;
         }
     }
 }

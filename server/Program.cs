@@ -66,8 +66,7 @@ public static class Program
         app.MapGet("/api/metrics", HandleMonthMetrics);
         app.MapDelete("/api/sessions/{sessionId}", HandleDeleteSession);
         app.MapDelete("/api/months/{month}", HandleDeleteMonth);
-        app.MapGet("/api/trash", (ServerOptions o, SessionTrash trash) =>
-            Results.Json(new TrashListResponse { RetentionDays = o.TrashRetentionDays, Items = trash.List() }, _jsonOptions));
+        app.MapGet("/api/trash", HandleTrashList);
         app.MapPost("/api/trash/{sessionId}/restore", HandleRestoreTrash);
         app.MapDelete("/api/trash/{sessionId}", (string sessionId, SessionTrash trash) =>
             !CsvSessionStore.IsValidSessionId(sessionId) ? Results.BadRequest(new { error = "invalid sessionId" })
@@ -152,18 +151,61 @@ public static class Program
     /// GET /api/months 처리기. 요약 파일이 있는 월 목록과 월별 집계를 돌려준다.
     /// 입력값은 없으며 200 상태와 월 목록 JSON을 반환한다.
     /// </summary>
-    private static IResult HandleMonths(string? project, SessionSummary summary)
+    private static IResult HandleMonths(HttpContext context, string? project, SessionSummary summary)
     {
-        return Results.Json(new MonthsResponse { Months = summary.ListMonths(project) }, _jsonOptions);
+        return Results.Json(new MonthsResponse { Months = summary.ListMonths(EffectiveProject(context, project)) }, _jsonOptions);
     }
 
     /// <summary>
     /// GET /api/projects 처리기. 요약에 있는 프로젝트 이름과 세션 수를 돌려준다.
-    /// 입력값은 없으며 200과 프로젝트 목록 JSON을 반환한다.
+    /// 200과 프로젝트 목록 JSON을 반환한다. 프로젝트 열람 키면 그 프로젝트 하나만(세션이 없어도) 돌려주고 scope에 이름을 담는다.
     /// </summary>
-    private static IResult HandleProjects(SessionSummary summary)
+    private static IResult HandleProjects(HttpContext context, SessionSummary summary)
     {
-        return Results.Json(new { projects = summary.ListProjects() }, _jsonOptions);
+        List<ProjectInfo> projects = summary.ListProjects();
+        string? scope = ApiKeyAuth.ReadScopeOf(context);
+        if (scope is not null)
+        {
+            projects = projects.Where(info => info.Name == scope).ToList();
+            if (projects.Count == 0)
+            {
+                projects.Add(new ProjectInfo { Name = scope, Sessions = 0 });
+            }
+        }
+
+        return Results.Json(new { projects, scope }, _jsonOptions);
+    }
+
+    /// <summary>
+    /// GET /api/trash 처리기. 휴지통 항목을 돌려준다. 프로젝트 열람 키면 그 프로젝트 항목만 보인다.
+    /// </summary>
+    private static IResult HandleTrashList(HttpContext context, ServerOptions options, SessionTrash trash)
+    {
+        string? scope = ApiKeyAuth.ReadScopeOf(context);
+        List<TrashItem> items = trash.List();
+        if (scope is not null)
+        {
+            items = items.Where(item => item.Row?.Project == scope).ToList();
+        }
+
+        return Results.Json(new TrashListResponse { RetentionDays = options.TrashRetentionDays, Items = items }, _jsonOptions);
+    }
+
+    /// <summary>
+    /// 요청에 적용할 프로젝트 조건. 프로젝트 열람 키면 요청 값과 상관없이 그 프로젝트로 고정한다.
+    /// </summary>
+    private static string? EffectiveProject(HttpContext context, string? requested)
+    {
+        return ApiKeyAuth.ReadScopeOf(context) ?? requested;
+    }
+
+    /// <summary>
+    /// 제한 없는 키는 모든 세션을 볼 수 있다. 프로젝트 열람 키는 최신 요약 행과 메타가 모두 같은 프로젝트를 가리켜야 한다.
+    /// </summary>
+    internal static bool CanReadSession(HttpContext context, SessionSummary summary, CsvSessionStore store, string sessionId)
+    {
+        string? scope = ApiKeyAuth.ReadScopeOf(context);
+        return scope is null || (summary.FindSession(sessionId)?.Row.Project == scope && store.ReadMeta(sessionId)?.Project == scope);
     }
 
     /// <summary>
@@ -178,6 +220,7 @@ public static class Program
         string? onlyIssues,
         string? sort,
         string? project,
+        HttpContext context,
         SessionSummary summary)
     {
         if (string.IsNullOrEmpty(month) || !_monthPattern.IsMatch(month))
@@ -185,6 +228,7 @@ public static class Program
             return Results.BadRequest(new { error = "month must be yyyy-MM" });
         }
 
+        project = EffectiveProject(context, project);
         List<SessionRow> sessions = summary.GetMonthSessions(month).Where(row => SessionSummary.ProjectMatches(row, project)).ToList();
         List<string> versions = sessions.Select(row => row.AppVersion).Distinct(StringComparer.Ordinal).ToList();
         versions.Sort((a, b) => AppVersionOrder.Compare(b, a));
@@ -230,6 +274,7 @@ public static class Program
         string? q,
         string? offset,
         string? limit,
+        HttpContext context,
         ServerOptions options,
         CsvSessionStore store,
         SessionSummary summary,
@@ -238,6 +283,11 @@ public static class Program
         if (!CsvSessionStore.IsValidSessionId(sessionId))
         {
             return Results.BadRequest(new { error = "invalid sessionId" });
+        }
+
+        if (!CanReadSession(context, summary, store, sessionId))
+        {
+            return Results.NotFound();
         }
 
         (string Month, SessionRow Row)? meta = summary.FindSession(sessionId);
@@ -286,30 +336,36 @@ public static class Program
     /// GET /api/sessions/{sessionId}/csv 처리기. 세션 CSV 파일을 내려준다.
     /// sessionId를 입력으로 사용하며 파일이 없으면 404를 반환한다.
     /// </summary>
-    private static IResult HandleSessionCsv(string sessionId, CsvSessionStore store)
+    private static IResult HandleSessionCsv(string sessionId, HttpContext context, CsvSessionStore store, SessionSummary summary)
     {
         if (!CsvSessionStore.IsValidSessionId(sessionId))
         {
             return Results.BadRequest(new { error = "invalid sessionId" });
         }
 
+        if (!CanReadSession(context, summary, store, sessionId))
+        {
+            return Results.NotFound();
+        }
+
         // 큰 세션(100MB 이상)도 메모리에 올리지 않고 파일을 그대로 흘려 보낸다
-        string path = store.SessionCsvPath(sessionId);
-        return File.Exists(path)
-            ? Results.Stream(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 16),
-                "text/csv; charset=utf-8", sessionId + ".csv")
-            : Results.NotFound();
+        return StreamStorageFile(store.SessionCsvPath(sessionId), "text/csv; charset=utf-8", sessionId + ".csv");
     }
 
     /// <summary>
     /// GET /api/sessions/{sessionId}/raw 처리기. 수신 원문 gzip을 내려준다.
     /// sessionId를 입력으로 사용하며 파일이 없으면 404를 반환한다.
     /// </summary>
-    private static IResult HandleSessionRaw(string sessionId, CsvSessionStore store)
+    private static IResult HandleSessionRaw(string sessionId, HttpContext context, CsvSessionStore store, SessionSummary summary)
     {
         if (!CsvSessionStore.IsValidSessionId(sessionId))
         {
             return Results.BadRequest(new { error = "invalid sessionId" });
+        }
+
+        if (!CanReadSession(context, summary, store, sessionId))
+        {
+            return Results.NotFound();
         }
 
         byte[]? bytes = store.ReadRawMerged(sessionId);
@@ -399,6 +455,7 @@ public static class Program
     private static IResult HandleMonthMetrics(
         string? month,
         string? project,
+        HttpContext context,
         ServerOptions options,
         CsvSessionStore store,
         SessionSummary summary)
@@ -407,6 +464,8 @@ public static class Program
         {
             return Results.BadRequest(new { error = "month must be yyyy-MM" });
         }
+
+        project = EffectiveProject(context, project);
 
         List<SessionRow> sessions = summary.GetMonthSessions(month).Where(row => SessionSummary.ProjectMatches(row, project)).ToList();
         Dictionary<string, (long Count, double Sum)> merged = new(StringComparer.Ordinal);
@@ -457,21 +516,34 @@ public static class Program
     /// <summary>
     /// GET /api/summary/{yyyy-MM}.csv 처리기. 월별 요약 CSV 파일을 내려준다.
     /// month(yyyy-MM)를 입력으로 사용하며 파일이 있으면 text/csv 스트림, 없거나 형식이 틀리면 404를 반환한다.
+    /// 월 요약에는 모든 프로젝트가 섞여 있으므로 프로젝트 열람 키는 403을 받는다.
     /// </summary>
-    private static IResult HandleSummary(string month, ServerOptions options)
+    private static IResult HandleSummary(string month, HttpContext context, ServerOptions options)
     {
+        if (ApiKeyAuth.ReadScopeOf(context) is not null)
+        {
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
+        }
+
         if (string.IsNullOrEmpty(month) || !_monthPattern.IsMatch(month))
         {
             return Results.NotFound();
         }
 
         string path = Path.Combine(options.DataPath, "summary", month + ".csv");
-        if (!File.Exists(path))
+        return StreamStorageFile(path, "text/csv; charset=utf-8", month + ".csv");
+    }
+
+    internal static IResult StreamStorageFile(string path, string contentType, string fileDownloadName)
+    {
+        try
+        {
+            return Results.Stream(StorageFile.OpenRead(path), contentType, fileDownloadName: fileDownloadName);
+        }
+        catch (IOException ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
             return Results.NotFound();
         }
-
-        return Results.File(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite), "text/csv; charset=utf-8", month + ".csv");
     }
 
     /// <summary>
@@ -525,6 +597,11 @@ public static class Program
         else if (string.IsNullOrEmpty(options.ReadApiKey) || string.IsNullOrEmpty(options.UploadApiKey))
         {
             logger.LogInformation("읽기·업로드 키가 비어 있어 관리 키로 대신합니다(단일 키 설정)");
+        }
+
+        foreach (string name in options.ProjectReadKeys.Keys.Where(name => !options.Projects.ContainsKey(name)))
+        {
+            logger.LogWarning("열람 키만 있고 업로드 키가 없는 프로젝트: {Project}", name);
         }
 
         logger.LogInformation(

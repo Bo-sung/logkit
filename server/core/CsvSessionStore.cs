@@ -13,7 +13,8 @@ namespace LogServer;
 /// </summary>
 internal static class FileLocks
 {
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> _gates = new();
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> _gates = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
     /// <summary>
     /// 지정한 파일 경로 전용의 잠금 객체를 돌려준다.
@@ -21,8 +22,18 @@ internal static class FileLocks
     /// </summary>
     public static SemaphoreSlim Get(string path)
     {
-        return _gates.GetOrAdd(path, _ => new SemaphoreSlim(1, 1));
+        return _gates.GetOrAdd(Path.GetFullPath(path), _ => new SemaphoreSlim(1, 1));
     }
+}
+
+public sealed class SessionOwnershipException : InvalidOperationException
+{
+    public string SessionId { get; }
+
+    public SessionOwnershipException(string sessionId) : base($"Session ownership mismatch: {sessionId}") =>
+        SessionId = sessionId;
+
+    public SessionOwnershipException(string sessionId, string message) : base(message) => SessionId = sessionId;
 }
 
 /// <summary>
@@ -43,10 +54,16 @@ public sealed class CsvSessionStore
     /// <summary>받을 수 있는 최대 파트 번호. 클라이언트가 5초마다 파트를 보내도 약 58일 분량이다.</summary>
     public const int MaxPartIndex = 999999;
 
-    private static readonly Regex _safeSessionId = new("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", RegexOptions.Compiled);
-    private static readonly Regex _partFilePattern = new(@"^" + FILE_BASE_CAPTURE + @"\.p(\d{4,6})\.csv$", RegexOptions.Compiled);
-    private static readonly Regex _rawPartFilePattern = new(@"^" + FILE_BASE_CAPTURE + @"\.p(\d{4,6})\.jsonl\.gz$", RegexOptions.Compiled);
+    private static readonly Regex _safeSessionId = new(@"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z", RegexOptions.Compiled);
+    private static readonly Regex _reservedSessionId = new(
+        @"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|\z)|\.(?:metrics|p[0-9]{4,6})\z",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    // ECMAScript의 \d는 파일명에 쓰는 ASCII 숫자와 일치한다.
+    private const RegexOptions PART_OPTIONS = RegexOptions.Compiled | RegexOptions.ECMAScript;
+    private static readonly Regex _partFilePattern = new(@"^" + FILE_BASE_CAPTURE + @"\.p(?<part>\d{4,6})\.csv\z", PART_OPTIONS);
+    private static readonly Regex _rawPartFilePattern = new(@"^" + FILE_BASE_CAPTURE + @"\.p(?<part>\d{4,6})\.jsonl\.gz\z", PART_OPTIONS);
     private static readonly UTF8Encoding _utf8Bom = new(true);
+    private static readonly UTF8Encoding _utf8NoBom = new(false);
 
     /// <summary>파일명에서 sessionId를 뽑는 정규식 공통 접두.</summary>
     private const string FILE_BASE_CAPTURE = "(?<id>[A-Za-z0-9][A-Za-z0-9._-]{0,63})";
@@ -91,15 +108,18 @@ public sealed class CsvSessionStore
 
     /// <summary>
     /// 파일명 목록을 파트 번호 오름차순으로 정렬해 돌려준다.
-    /// 파일명과 파트 번호 정규식을 사용하며, 번호를 못 읽은 파일은 맨 뒤로 보낸다.
+    /// 세션 ID 전체가 일치하는 파트 파일만 포함한다.
     /// </summary>
-    private static List<(int Part, string Path)> SortPartFiles(IEnumerable<string> filePaths, Regex pattern)
+    private static List<(int Part, string Path)> SortPartFiles(string sessionId, IEnumerable<string> filePaths, Regex pattern)
     {
         List<(int Part, string Path)> parts = new();
         foreach (string filePath in filePaths)
         {
             Match match = pattern.Match(Path.GetFileName(filePath));
-            parts.Add(match.Success ? (int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture), filePath) : (int.MaxValue, filePath));
+            if (match.Success && match.Groups["id"].Value.Equals(sessionId, StringComparison.Ordinal))
+            {
+                parts.Add((int.Parse(match.Groups["part"].Value, CultureInfo.InvariantCulture), filePath));
+            }
         }
 
         parts.Sort((a, b) => a.Part.CompareTo(b.Part));
@@ -112,7 +132,7 @@ public sealed class CsvSessionStore
     /// </summary>
     public static bool IsValidSessionId(string? sessionId)
     {
-        return !string.IsNullOrEmpty(sessionId) && _safeSessionId.IsMatch(sessionId);
+        return !string.IsNullOrEmpty(sessionId) && _safeSessionId.IsMatch(sessionId) && !_reservedSessionId.IsMatch(sessionId);
     }
 
     /// <summary>
@@ -136,7 +156,7 @@ public sealed class CsvSessionStore
             return null;
         }
 
-        using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 16);
+        using FileStream stream = StorageFile.OpenRead(path);
         using StreamReader reader = new(stream, System.Text.Encoding.UTF8);
         return SessionQuery.ParseEntries(reader);
     }
@@ -148,12 +168,38 @@ public sealed class CsvSessionStore
     /// </summary>
     public void SavePartFiles(UploadBatch batch, byte[]? rawBody, bool rawBodyIsGzip)
     {
+        if (!IsValidSessionId(batch.SessionId))
+        {
+            throw new ArgumentException("세션 ID가 잘못되었습니다.", nameof(batch.SessionId));
+        }
+
+        if (batch.PartIndex < 0 || batch.PartIndex > MaxPartIndex)
+        {
+            throw new ArgumentOutOfRangeException(nameof(batch.PartIndex));
+        }
+
         // 세션 전체를 한 번에 직렬화하기 위해 메타 파일 경로를 세션 잠금으로 쓴다.
         SemaphoreSlim gate = FileLocks.Get(MetaPath(batch.SessionId));
         gate.Wait();
         try
         {
-            WriteMetaFile(batch);
+            SessionMeta? previous = ReadOwnerMeta(batch.SessionId);
+            if (previous is null)
+            {
+                // Windows에서는 대소문자가 다른 이름도 같은 물리 파일을 덮어쓸 수 있다.
+                StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                if (SessionFiles(batch.SessionId, comparison).Count > 0)
+                {
+                    throw new SessionOwnershipException(batch.SessionId);
+                }
+            }
+            else if (!string.Equals(previous.Project ?? "", batch.Project ?? "", StringComparison.Ordinal)
+                || (!string.IsNullOrEmpty(previous.SessionId) && !previous.SessionId.Equals(batch.SessionId, StringComparison.Ordinal)))
+            {
+                throw new SessionOwnershipException(batch.SessionId);
+            }
+
+            WriteMetaFile(batch, previous);
             WritePartCsv(batch);
             WriteMetricsCsv(batch);
             WriteRawPart(batch, rawBody, rawBodyIsGzip);
@@ -170,6 +216,11 @@ public sealed class CsvSessionStore
     /// </summary>
     public void RebuildSession(string sessionId)
     {
+        if (!IsValidSessionId(sessionId))
+        {
+            throw new ArgumentException("세션 ID가 잘못되었습니다.", nameof(sessionId));
+        }
+
         SemaphoreSlim gate = FileLocks.Get(MetaPath(sessionId));
         gate.Wait();
         try
@@ -186,9 +237,8 @@ public sealed class CsvSessionStore
     /// 세션 헤더 정보를 메타 JSON으로 교체 기록한다.
     /// 파트가 여러 번 나눠 오므로 종료 시각은 가장 늦은 값, 정상 종료·잘림 여부는 한 파트라도 true면 true로 합친다.
     /// </summary>
-    private void WriteMetaFile(UploadBatch batch)
+    private void WriteMetaFile(UploadBatch batch, SessionMeta? previous)
     {
-        SessionMeta? previous = ReadMeta(batch.SessionId);
         string endedAtUtc = batch.EndedAtUtc;
         if (previous is not null && string.CompareOrdinal(previous.EndedAtUtc, endedAtUtc) > 0)
         {
@@ -198,7 +248,7 @@ public sealed class CsvSessionStore
         SessionMeta meta = new SessionMeta
         {
             SessionId = batch.SessionId,
-            Project = string.IsNullOrEmpty(batch.Project) ? previous?.Project ?? string.Empty : batch.Project,
+            Project = batch.Project ?? string.Empty,
             StartedAtUtc = batch.StartedAtUtc,
             EndedAtUtc = endedAtUtc,
             AppVersion = batch.AppVersion,
@@ -208,7 +258,7 @@ public sealed class CsvSessionStore
             EndedCleanly = batch.EndedCleanly || (previous?.EndedCleanly ?? false),
             Truncated = batch.Truncated || (previous?.Truncated ?? false),
         };
-        WriteAtomicText(MetaPath(batch.SessionId), JsonSerializer.Serialize(meta, JsonWeb));
+        StorageFile.WriteAtomicText(MetaPath(batch.SessionId), JsonSerializer.Serialize(meta, JsonWeb), _utf8NoBom);
     }
 
     /// <summary>파트 항목을 헤더 없는 CSV 행들로 교체 기록한다. 통합 CSV의 행 형식과 같다.</summary>
@@ -220,7 +270,7 @@ public sealed class CsvSessionStore
             builder.Append(BuildEntryRow(entry)).Append(CRLF);
         }
 
-        WriteAtomicText(PartCsvPath(batch.SessionId, batch.PartIndex), builder.ToString());
+        StorageFile.WriteAtomicText(PartCsvPath(batch.SessionId, batch.PartIndex), builder.ToString(), _utf8Bom);
     }
 
     /// <summary>세션 지표를 CSV로 교체 기록한다. 샘플이 비어 있으면 기존 지표 파일을 유지한다.</summary>
@@ -241,7 +291,7 @@ public sealed class CsvSessionStore
             builder.Append(sample.Sum.ToString("R", CultureInfo.InvariantCulture)).Append(CRLF);
         }
 
-        WriteAtomicText(MetricsCsvPath(batch.SessionId), builder.ToString());
+        StorageFile.WriteAtomicText(MetricsCsvPath(batch.SessionId), builder.ToString(), _utf8Bom);
     }
 
     /// <summary>수신 원문을 파트 번호 raw gzip으로 교체 기록한다. KeepRawJsonl이 false면 아무것도 하지 않는다.</summary>
@@ -253,7 +303,7 @@ public sealed class CsvSessionStore
         }
 
         byte[] compressed = rawBodyIsGzip ? rawBody : GzipCompress(rawBody);
-        WriteAtomicBytes(RawPartPath(batch.SessionId, batch.PartIndex), compressed);
+        StorageFile.WriteAtomicBytes(RawPartPath(batch.SessionId, batch.PartIndex), compressed);
     }
 
     /// <summary>파트 CSV를 번호순으로 이어 붙여 통합 세션 CSV를 교체 기록한다.</summary>
@@ -261,16 +311,25 @@ public sealed class CsvSessionStore
     {
         StringBuilder builder = new StringBuilder();
         builder.Append(SESSION_HEADER).Append(CRLF);
-        if (Directory.Exists(SessionsDirectory))
+        foreach ((int _, string partFile) in SortPartFiles(sessionId,
+            GetFilesIfPresent(SessionsDirectory, sessionId + ".p*.csv"), _partFilePattern))
         {
-            foreach ((int _, string partFile) in SortPartFiles(
-                Directory.GetFiles(SessionsDirectory, sessionId + ".p*.csv"), _partFilePattern))
-            {
-                builder.Append(File.ReadAllText(partFile));
-            }
+            builder.Append(StorageFile.ReadText(partFile));
         }
 
-        WriteAtomicText(SessionCsvPath(sessionId), builder.ToString());
+        StorageFile.WriteAtomicText(SessionCsvPath(sessionId), builder.ToString(), _utf8Bom);
+    }
+
+    private SessionMeta? ReadOwnerMeta(string sessionId)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<SessionMeta>(StorageFile.ReadText(MetaPath(sessionId)), JsonWeb)
+                ?? throw new SessionOwnershipException(sessionId);
+        }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+        catch (JsonException) { throw new SessionOwnershipException(sessionId); }
     }
 
     /// <summary>
@@ -279,17 +338,11 @@ public sealed class CsvSessionStore
     /// </summary>
     public SessionMeta? ReadMeta(string sessionId)
     {
-        string path = MetaPath(sessionId);
-        if (!File.Exists(path))
-        {
-            return null;
-        }
-
         try
         {
-            return JsonSerializer.Deserialize<SessionMeta>(File.ReadAllText(path), JsonWeb);
+            return ReadOwnerMeta(sessionId);
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is SessionOwnershipException or IOException or UnauthorizedAccessException)
         {
             return null;
         }
@@ -308,7 +361,7 @@ public sealed class CsvSessionStore
             return metrics;
         }
 
-        List<string[]> rows = CsvText.ParseRows(File.ReadAllText(path));
+        List<string[]> rows = CsvText.ParseRows(StorageFile.ReadText(path));
         for (int i = 1; i < rows.Count; i++)
         {
             string[] cells = rows[i];
@@ -334,21 +387,27 @@ public sealed class CsvSessionStore
     /// </summary>
     public byte[]? ReadRawMerged(string sessionId)
     {
-        List<(int Part, string Path)> rawParts = Directory.Exists(RawDirectory)
-            ? SortPartFiles(Directory.GetFiles(RawDirectory, sessionId + ".p*.jsonl.gz"), _rawPartFilePattern)
-            : new List<(int, string)>();
+        if (!IsValidSessionId(sessionId))
+        {
+            return null;
+        }
+
+        List<(int Part, string Path)> rawParts = SortPartFiles(sessionId,
+            GetFilesIfPresent(RawDirectory, sessionId + ".p*.jsonl.gz"), _rawPartFilePattern);
 
         if (rawParts.Count == 0)
         {
-            string legacyPath = RawFilePath(sessionId);
-            return File.Exists(legacyPath) ? File.ReadAllBytes(legacyPath) : null;
+            string name = Path.GetFileName(RawFilePath(sessionId));
+            string? legacyPath = GetFilesIfPresent(RawDirectory, name)
+                .FirstOrDefault(p => Path.GetFileName(p).Equals(name, StringComparison.Ordinal));
+            return legacyPath is null ? null : StorageFile.ReadBytes(legacyPath);
         }
 
         using MemoryStream merged = new();
         foreach ((int _, string partFile) in rawParts)
         {
-            byte[] bytes = File.ReadAllBytes(partFile);
-            merged.Write(bytes, 0, bytes.Length);
+            using FileStream part = StorageFile.OpenRead(partFile);
+            part.CopyTo(merged);
         }
 
         return merged.ToArray();
@@ -357,33 +416,48 @@ public sealed class CsvSessionStore
     /// <summary>
     /// 세션 파일 경로 목록. sessions 아래(통합·메타·지표·파트 CSV)와 raw 아래(단일·파트 gzip)를 (하위 폴더 이름, 경로)로 돌려준다.
     /// </summary>
-    private List<(string Folder, string Path)> SessionFiles(string sessionId)
+    private List<(string Folder, string Path)> SessionFiles(string sessionId, StringComparison comparison = StringComparison.Ordinal)
     {
         List<(string Folder, string Path)> files = new();
-        foreach (string path in new[] { MetaPath(sessionId), MetricsCsvPath(sessionId), SessionCsvPath(sessionId) })
+        if (!IsValidSessionId(sessionId))
         {
-            if (File.Exists(path))
+            return files;
+        }
+
+        foreach (string path in GetFilesIfPresent(SessionsDirectory, sessionId + ".*"))
+        {
+            string name = Path.GetFileName(path);
+            Match part = _partFilePattern.Match(name);
+            if (name.Equals(sessionId + ".meta.json", comparison) || name.Equals(sessionId + ".metrics.csv", comparison)
+                || name.Equals(sessionId + ".csv", comparison) || (part.Success && part.Groups["id"].Value.Equals(sessionId, comparison)))
             {
                 files.Add(("sessions", path));
             }
         }
 
-        if (Directory.Exists(SessionsDirectory))
+        foreach (string path in GetFilesIfPresent(RawDirectory, sessionId + ".*"))
         {
-            files.AddRange(Directory.GetFiles(SessionsDirectory, sessionId + ".p*.csv").Select(p => ("sessions", p)));
-        }
-
-        if (Directory.Exists(RawDirectory))
-        {
-            files.AddRange(Directory.GetFiles(RawDirectory, sessionId + ".p*.jsonl.gz").Select(p => ("raw", p)));
-        }
-
-        if (File.Exists(RawFilePath(sessionId)))
-        {
-            files.Add(("raw", RawFilePath(sessionId)));
+            string name = Path.GetFileName(path);
+            Match part = _rawPartFilePattern.Match(name);
+            if (name.Equals(sessionId + ".jsonl.gz", comparison) || (part.Success && part.Groups["id"].Value.Equals(sessionId, comparison)))
+            {
+                files.Add(("raw", path));
+            }
         }
 
         return files;
+    }
+
+    private static string[] GetFilesIfPresent(string directory, string pattern)
+    {
+        try
+        {
+            return Directory.GetFiles(directory, pattern);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return Array.Empty<string>();
+        }
     }
 
     /// <summary>세션 파일(sessions·raw)이 하나라도 있으면 true.</summary>
@@ -451,7 +525,6 @@ public sealed class CsvSessionStore
             else if (file.EndsWith(".csv", StringComparison.Ordinal))
             {
                 id = file[..^".csv".Length];
-                withCsv.Add(id);
             }
             else
             {
@@ -461,6 +534,11 @@ public sealed class CsvSessionStore
             if (!IsValidSessionId(id))
             {
                 continue;
+            }
+
+            if (file.Equals(id + ".csv", StringComparison.Ordinal))
+            {
+                withCsv.Add(id);
             }
 
             DateTime written = File.GetLastWriteTimeUtc(path);
@@ -492,7 +570,7 @@ public sealed class CsvSessionStore
             {
                 string target = Path.Combine(targetRoot, folder, Path.GetFileName(path));
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                if (path == MetaPath(sessionId))
+                if (Path.GetFileName(path).Equals(sessionId + ".meta.json", StringComparison.Ordinal))
                 {
                     // 메타 경로가 곧 세션 잠금이라 잠금 없이 옮긴다(재진입 시 교착)
                     File.Move(path, target, overwrite: true);
@@ -572,7 +650,7 @@ public sealed class CsvSessionStore
     public static string BuildEntryRow(LogEntry entry)
     {
         StringBuilder builder = new StringBuilder();
-        builder.Append(FormatTimestamp(entry.TimestampUtc)).Append(',');
+        builder.Append(EscapeCsvField(FormatTimestamp(entry.TimestampUtc))).Append(',');
         builder.Append(EscapeCsvField(NormalizeField(entry.Level, MAX_SHORT_CHARS))).Append(',');
         builder.Append(EscapeCsvField(NormalizeField(entry.Category, MAX_SHORT_CHARS))).Append(',');
         builder.Append(EscapeCsvField(NormalizeField(entry.Scene, MAX_SHORT_CHARS))).Append(',');
@@ -711,27 +789,5 @@ public sealed class CsvSessionStore
         }
 
         return buffer.ToArray();
-    }
-
-    /// <summary>
-    /// 텍스트를 UTF-8 BOM으로 임시 파일에 쓴 뒤 덮어써서 중간에 잘린 CSV를 막는다.
-    /// path와 content를 사용하며 대상 파일 내용을 교체한다.
-    /// </summary>
-    private static void WriteAtomicText(string path, string content)
-    {
-        string temp = path + ".tmp";
-        File.WriteAllText(temp, content, _utf8Bom);
-        File.Move(temp, path, true);
-    }
-
-    /// <summary>
-    /// 바이트 배열을 임시 파일에 쓴 뒤 덮어써서 잘린 raw 파일을 막는다.
-    /// path와 bytes를 사용하며 대상 파일 내용을 교체한다.
-    /// </summary>
-    private static void WriteAtomicBytes(string path, byte[] bytes)
-    {
-        string temp = path + ".tmp";
-        File.WriteAllBytes(temp, bytes);
-        File.Move(temp, path, true);
     }
 }

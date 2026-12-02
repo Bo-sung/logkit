@@ -13,7 +13,7 @@ Count/Measure 지표 → sessions/{id}.metrics.csv 저장 → 세션·월 단위
 분석 서버 → /api/export/* 로 세션 복사 → 게임별 분석(버전·가설·총기·리플레이)
 ```
 
-구성: `server/` (이 서버, 실행 프로젝트) · `core/` (세션 저장 형식·파서·인증을 담은 공용 라이브러리, 별도 저장소 LogKit Core의 서브모듈 자리). 게임별 분석 서버는 별도 저장소(GGGG 분석 서버)다.
+구성: `server/` (이 서버, 실행 프로젝트) · `core/` (세션 저장 형식·파서·인증을 담은 공용 라이브러리. 지금은 이 저장소에서 직접 추적하며, 별도 저장소 `logkit-core`로 떼어내 서브모듈로 두는 것이 목표). 게임별 분석 서버는 별도 저장소의 게임별 분석 서버다.
 
 ## 실행
 
@@ -29,21 +29,23 @@ dotnet run        # http://0.0.0.0:5000 에서 대기
 | 키 | 기본값 | 설명 |
 | --- | --- | --- |
 | Urls | `http://0.0.0.0:5000` | 대기 주소 |
-| ApiKey | `dev-log-key` | 관리 키. 삭제·복원·맵 등록 등 데이터를 바꾸는 호출에 쓴다. 읽기·업로드 키를 비우면 조회·업로드에도 쓰인다(예전 단일 키 설정과 같은 동작). 비어 있으면 `/api`를 전부 401로 거부 |
+| ApiKey | (비움) | 관리 키. 삭제·복원 등 데이터를 바꾸는 호출에 쓴다. 읽기·업로드 키를 비우면 조회·업로드에도 쓰인다(예전 단일 키 설정과 같은 동작). 비어 있으면 `/api/*`를 전부 401로 거부한다. `Projects`·`ProjectReadKeys`의 어떤 키든 전역 키(`ApiKey`·`ReadApiKey`·`UploadApiKey`)나 다른 프로젝트 키와 겹치면 기동하지 않는다(`ArgumentException`). 기존에 키를 공유하던 배포본은 업그레이드 전에 키를 교체해야 한다 |
 | ReadApiKey | (비움) | 열람 키. GM 툴과 분석 서버(내보내기)가 쓴다. 조회만 허용하고 변경 호출은 403. 비우면 ApiKey |
 | UploadApiKey | (비움) | 공용 업로드 키. `POST /api/logs`만 허용하며 프로젝트 라벨은 붙지 않는다. 비우면 ApiKey |
-| Projects | `{}` | 프로젝트 이름 → 업로드 키. 예: `{"gggg": "<키>", "poc_ts": "<키>"}`. 이 키로 올라온 로그는 그 프로젝트 라벨을 받는다(이름은 소문자·숫자·_·- 32자 이내). 클라이언트가 보낸 프로젝트 값은 무시한다 |
+| Projects | `{}` | 프로젝트 이름 → 업로드 키. 예: `{"sample_game": "<키>", "project_b": "<키>"}`. 이 키로 올라온 로그는 그 프로젝트 라벨을 받는다(이름은 소문자·숫자·_·- 32자 이내). 클라이언트가 보낸 프로젝트 값은 무시한다 |
+| ProjectReadKeys | `{}` | 프로젝트 이름 → 프로젝트 열람 키. GM 툴에 이 키를 넣으면 그 프로젝트 세션만 보이고 삭제·복원은 403이다. 다른 어떤 키와도 같으면 기동하지 않는다. `tools/project-keys.ps1`로 발급한다 |
 | DataPath | `data` | CSV·raw 저장 루트(프로세스 작업 디렉터리 기준, 상시 운영 시 절대 경로 권장) |
 | MaxBodyBytes | 5242880 | gzip 본문 상한(초과 시 413) |
+| MaxDecompressedBytes | 67108864 | 압축 해제 상한(64 MiB). 넘는 본문은 202 응답 뒤 비동기로 `data/inbox/failed/`에 격리된다 |
 | KeepRawJsonl | true | 수신 원문을 `data/raw/`에 보존할지 여부 |
 | RawRetentionDays | 90 | raw 보존 일수. 기동 시 경과분을 삭제 |
 | TrashRetentionDays | 7 | 휴지통 보관 일수. 기동 직후와 매시간 확인해 삭제한 지 이만큼 지난 세션을 영구 삭제(0 이하면 자동 삭제 안 함) |
 | InboxProcessIntervalSeconds | 2 | 업로드가 오면 이만큼 더 기다렸다가 그사이 도착분까지 한 번에 처리 |
-| DerivedMetrics | (공격 명중률 1건) | 파생 지표 규칙. 분자·분모 지표 키의 몫을 계산한다. 키는 클라이언트 `GameLogger.Count`의 key와 일치 |
+| DerivedMetrics | `[]` (비움) | 파생 지표 규칙. 분자·분모 지표 키의 몫을 계산한다. 키는 클라이언트 `GameLogger.Count`의 key와 일치 |
 
 ```json
 "DerivedMetrics": [
-  { "Name": "공격 명중률", "Numerator": "AttackHit", "Denominator": "Attack", "Unit": "%" }
+  { "Name": "성공률", "Numerator": "SuccessCount", "Denominator": "TotalCount", "Unit": "%" }
 ]
 ```
 
@@ -74,23 +76,27 @@ dotnet run        # http://0.0.0.0:5000 에서 대기
 | `GET /api/export/sessions/{id}/meta` | 필요 | 200 JSON | 분석 서버용 세션 메타(앱 버전·플랫폼·시작/종료 시각) |
 | `GET /api/export/sessions/{id}/metrics` | 필요 | 200 `text/csv` | 분석 서버용 세션 지표 CSV |
 
-인증은 `X-Api-Key` 헤더 하나다. 키는 역할별로 나뉜다: 업로드 키는 `POST /api/logs`만, 열람 키는 조회·내보내기만, 관리 키는 나머지 변경 호출까지 쓸 수 있다. 키가 맞지 않으면 401, 키는 맞지만 역할이 모자라면 403이다. 브라우저 다운로드 링크처럼 헤더를 붙일 수 없는 요청은 `?key=API키` 쿼리로 대신할 수 있다. `/health`와 `/dashboard` 페이지 자체는 예외고, 대시보드가 부르는 `/api` 호출은 전부 검사한다.
+인증은 `X-Api-Key` 헤더 하나다. 키는 역할별로 나뉜다: 업로드 키는 `POST /api/logs`만, 열람 키는 조회·내보내기만, 관리 키는 나머지 변경 호출까지 쓸 수 있다. 키가 맞지 않으면 401, 키는 맞지만 역할이 모자라면 403이다.
+
+프로젝트 열람 키(`ProjectReadKeys`)는 조회 범위가 그 프로젝트로 고정된다. 목록·월·지표·내보내기 목록의 `project` 값은 무시되고, 다른 프로젝트 세션의 상세·CSV·원문·내보내기 파일은 404, 여러 프로젝트가 섞인 월 요약 CSV는 403이다. `/api/projects` 응답의 `scope`에 프로젝트 이름이 담기고, GM 툴은 이때 "전체 프로젝트"를 숨긴다.
+
+키 배치 권장: 관리 키는 운영자만, 공용 열람 키(`ReadApiKey`)는 분석 서버의 `IngestApiKey`로만 쓰고, 프로젝트 팀에는 업로드 키와 프로젝트 열람 키만 준다. 프로젝트 업로드 키가 관리 키와 같으면 기동 시 거부(`ArgumentException`)되며, 공용 `UploadApiKey`를 비워 두면 관리 키가 공용 업로드까지 겸하므로 기동 로그에 안내가 남는다. 브라우저 다운로드 링크처럼 헤더를 붙일 수 없는 요청은 `?key=API키` 쿼리로 대신할 수 있다. `/health`와 `/dashboard` 페이지 자체는 예외고, 대시보드가 부르는 `/api` 호출은 전부 검사한다.
 
 ```bash
 # 월 목록과 세션 검색
-curl -H "X-Api-Key: dev-log-key" http://localhost:5000/api/months
-curl -H "X-Api-Key: dev-log-key" "http://localhost:5000/api/sessions?month=2026-10&onlyIssues=true&sort=errors"
+curl -H "X-Api-Key: $LOGKIT_READ_KEY" http://localhost:5000/api/months
+curl -H "X-Api-Key: $LOGKIT_READ_KEY" "http://localhost:5000/api/sessions?month=2026-10&onlyIssues=true&sort=errors"
 
 # 세션 상세 — Error·Exception만, '보스' 포함 항목 최대 100건
-curl -H "X-Api-Key: dev-log-key" \
+curl -H "X-Api-Key: $LOGKIT_READ_KEY" \
   "http://localhost:5000/api/sessions/s1234abcd-2026101401?levels=Error,Exception&q=%EB%B3%B4%EC%8A%A4&limit=100"
 
 # 세션 삭제, 월 전체 삭제
-curl -X DELETE -H "X-Api-Key: dev-log-key" http://localhost:5000/api/sessions/s1234abcd-2026101401
-curl -X DELETE -H "X-Api-Key: dev-log-key" http://localhost:5000/api/months/2026-10
+curl -X DELETE -H "X-Api-Key: $LOGKIT_ADMIN_KEY" http://localhost:5000/api/sessions/s1234abcd-2026101401
+curl -X DELETE -H "X-Api-Key: $LOGKIT_ADMIN_KEY" http://localhost:5000/api/months/2026-10
 
 # 요약 열람
-curl -H "X-Api-Key: dev-log-key" http://localhost:5000/api/summary/2026-10.csv
+curl -H "X-Api-Key: $LOGKIT_READ_KEY" http://localhost:5000/api/summary/2026-10.csv
 ```
 
 ## 대시보드 (GM툴)
@@ -153,9 +159,9 @@ curl -H "X-Api-Key: dev-log-key" http://localhost:5000/api/summary/2026-10.csv
 
 ## 다른 PC에 상시 배포
 
-1. `dotnet publish -c Release -o publish` 후 `publish/`를 대상 PC로 복사(예: `C:\UnityCI\LogServer`).
+1. `dotnet publish -c Release -o publish` 후 `publish/`를 대상 PC의 설치 디렉터리(`<INSTALL_DIR>`)로 복사.
 2. `appsettings.json`의 `DataPath`를 절대 경로로 지정(작업 디렉터리 의존 제거).
-3. 자동시작: 시작 레지스트리(HKCU Run) 또는 예약 작업으로 `deploy/launch.vbs`(숨김 실행 런처)를 실행. 레지스트리 등록 파일은 `deploy/logserver-autostart.reg`.
+3. 자동시작: 시작 레지스트리(HKCU Run) 또는 예약 작업으로 `deploy/launch.vbs`(숨김 실행 런처)를 실행. 레지스트리 등록 파일은 `deploy/logserver-autostart.reg`이며, 경로는 `<INSTALL_DIR>\\launch.vbs`처럼 역슬래시를 두 번(`\\`) 써서 적는다.
 4. 방화벽: 포트 5000 인바운드 허용 규칙 추가. **exe 최초 실행 시 Windows가 만드는 프로그램 단위 차단 규칙이 포트 허용보다 우선하므로, 접속이 안 되면 차단 규칙(LogServer) 존재 여부를 먼저 확인하고 제거한다.**
 
 ## 유의사항
@@ -168,4 +174,4 @@ curl -H "X-Api-Key: dev-log-key" http://localhost:5000/api/summary/2026-10.csv
 
 분석 서버는 이 서버의 `GET /api/export/index`를 주기적으로 읽어, 바뀐 세션의 CSV·메타·지표만 자기 미러로 복사한다.
 수신 서버는 분석 서버의 존재를 알지 못하며, 같은 내보내기 API를 여러 분석 서버가 함께 읽어도 된다.
-분석 서버 구성은 GGGG 분석 서버 저장소의 README를 본다.
+분석 서버 구성은 게임별 분석 서버 저장소의 README를 본다.

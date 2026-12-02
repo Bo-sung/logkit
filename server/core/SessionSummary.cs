@@ -146,7 +146,7 @@ public sealed class SessionSummary
         try
         {
             List<string[]> rows = File.Exists(path)
-                ? CsvText.ParseRows(File.ReadAllText(path))
+                ? CsvText.ParseRows(StorageFile.ReadText(path))
                 : new List<string[]>();
             if (rows.Count == 0)
             {
@@ -242,9 +242,9 @@ public sealed class SessionSummary
     /// </summary>
     public List<SessionRow> GetMonthSessions(string month)
     {
-        List<SessionRow> sessions = ReadMonthRows(month);
-        sessions.Sort((a, b) => string.CompareOrdinal(b.DateUtc, a.DateUtc));
-        return sessions;
+        return ReadMonthRows(month)
+            .OrderByDescending(row => row.DateUtc, StringComparer.Ordinal)
+            .ToList();
     }
 
     /// <summary>
@@ -258,7 +258,7 @@ public sealed class SessionSummary
             return null;
         }
 
-        foreach (string file in Directory.GetFiles(SummaryDirectory, "*.csv"))
+        foreach (string file in Directory.GetFiles(SummaryDirectory, "*.csv").OrderDescending(StringComparer.Ordinal))
         {
             Match match = _monthFilePattern.Match(Path.GetFileName(file));
             if (!match.Success)
@@ -266,17 +266,13 @@ public sealed class SessionSummary
                 continue;
             }
 
-            List<string[]> rows = CsvText.ParseRows(File.ReadAllText(file));
-            int index = IndexOfSession(rows, sessionId);
-            if (index < 0)
+            string month = match.Groups[1].Value;
+            SessionRow? newest = ReadMonthRows(month)
+                .Where(row => row.SessionId.Equals(sessionId, StringComparison.Ordinal))
+                .MaxBy(row => row.DateUtc, StringComparer.Ordinal);
+            if (newest is not null)
             {
-                continue;
-            }
-
-            SessionRow? row = ToSessionRow(rows[index]);
-            if (row != null)
-            {
-                return (match.Groups[1].Value, row);
+                return (month, newest);
             }
         }
 
@@ -312,7 +308,7 @@ public sealed class SessionSummary
                     continue;
                 }
 
-                List<string[]> rows = CsvText.ParseRows(File.ReadAllText(file));
+                List<string[]> rows = CsvText.ParseRows(StorageFile.ReadText(file));
                 int index = IndexOfSession(rows, sessionId);
                 if (index < 0)
                 {
@@ -375,9 +371,7 @@ public sealed class SessionSummary
             builder.Append(JoinRow(rows[i])).Append(CRLF);
         }
 
-        string temp = path + ".tmp";
-        File.WriteAllText(temp, builder.ToString(), _utf8Bom);
-        File.Move(temp, path, true);
+        StorageFile.WriteAtomicText(path, builder.ToString(), _utf8Bom);
     }
 
     /// <summary>
@@ -393,7 +387,7 @@ public sealed class SessionSummary
         }
 
         List<SessionRow> sessions = new();
-        foreach (string[] cells in CsvText.ParseRows(File.ReadAllText(path)))
+        foreach (string[] cells in CsvText.ParseRows(StorageFile.ReadText(path)))
         {
             SessionRow? row = ToSessionRow(cells);
             if (row != null)

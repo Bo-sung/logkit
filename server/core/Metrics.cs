@@ -7,13 +7,13 @@ namespace LogServer;
 /// </summary>
 public sealed class DerivedMetricOptions
 {
-    /// <summary>파생 지표 이름(예: 공격 명중률).</summary>
+    /// <summary>파생 지표 이름(예: 성공률).</summary>
     public string Name { get; set; } = string.Empty;
 
-    /// <summary>분자 지표 키(예: AttackHit).</summary>
+    /// <summary>분자 지표 키(예: SuccessCount).</summary>
     public string Numerator { get; set; } = string.Empty;
 
-    /// <summary>분모 지표 키(예: Attack).</summary>
+    /// <summary>분모 지표 키(예: TotalCount).</summary>
     public string Denominator { get; set; } = string.Empty;
 
     /// <summary>표기 단위. 기본 %.</summary>

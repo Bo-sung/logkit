@@ -11,7 +11,6 @@ public sealed class UploadInbox
 {
     private const string GZIP_EXTENSION = ".json.gz";
     private const string JSON_EXTENSION = ".json";
-    private const string TEMP_EXTENSION = ".tmp";
     private const string PROJECT_SEPARATOR = "~";
 
     private readonly ServerOptions _options;
@@ -41,10 +40,23 @@ public sealed class UploadInbox
         string label = string.IsNullOrEmpty(project) ? string.Empty : PROJECT_SEPARATOR + project;
         string name = $"{DateTime.UtcNow.Ticks:D19}_{sequence:D10}{label}" + (isGzip ? GZIP_EXTENSION : JSON_EXTENSION);
         string path = Path.Combine(InboxDirectory, name);
-        string tempPath = path + TEMP_EXTENSION;
-
-        await File.WriteAllBytesAsync(tempPath, body, cancellationToken);
-        File.Move(tempPath, path);
+        string tempPath = Path.Combine(InboxDirectory, $".{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
+        bool ownsTemp = false;
+        try
+        {
+            using (FileStream stream = new(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, useAsync: true))
+            {
+                ownsTemp = true;
+                await stream.WriteAsync(body.AsMemory(), cancellationToken);
+            }
+            File.Move(tempPath, path);
+            ownsTemp = false;
+        }
+        finally
+        {
+            if (ownsTemp)
+                File.Delete(tempPath);
+        }
         _arrived.Release();
     }
 
@@ -63,27 +75,17 @@ public sealed class UploadInbox
     /// <summary>
     /// 처리 대기 파일을 도착순으로 최대 limit개 돌려준다. 쓰는 중인 임시 파일은 제외한다.
     /// </summary>
-    public List<string> ListPending(int limit)
-    {
-        if (!Directory.Exists(InboxDirectory))
-        {
-            return new List<string>();
-        }
-
-        List<string> files = Directory.GetFiles(InboxDirectory)
-            .Where(path => !path.EndsWith(TEMP_EXTENSION, StringComparison.Ordinal))
-            .ToList();
-        files.Sort(StringComparer.Ordinal);
-        return files.Count > limit ? files.GetRange(0, limit) : files;
-    }
+    public List<string> ListPending(int limit) =>
+        PendingFiles().OrderBy(path => path, StringComparer.Ordinal).Take(limit).ToList();
 
     /// <summary>수신함에 남은 처리 대기 파일 수.</summary>
-    public int CountPending()
-    {
-        return Directory.Exists(InboxDirectory)
-            ? Directory.GetFiles(InboxDirectory).Count(path => !path.EndsWith(TEMP_EXTENSION, StringComparison.Ordinal))
-            : 0;
-    }
+    public int CountPending() => PendingFiles().Count();
+
+    private IEnumerable<string> PendingFiles() =>
+        Directory.Exists(InboxDirectory)
+            ? Directory.EnumerateFiles(InboxDirectory, "*", SearchOption.TopDirectoryOnly)
+                .Where(path => path.EndsWith(JSON_EXTENSION, StringComparison.Ordinal) || IsGzipFile(path))
+            : Enumerable.Empty<string>();
 
     /// <summary>
     /// 수신함 파일 이름에서 프로젝트 라벨을 꺼낸다. 라벨이 없는 예전 파일이면 빈 문자열이다.
@@ -102,17 +104,18 @@ public sealed class UploadInbox
     /// <summary>수신함 파일이 gzip 본문인지 확인한다.</summary>
     public static bool IsGzipFile(string path) => path.EndsWith(GZIP_EXTENSION, StringComparison.Ordinal);
 
-    /// <summary>처리할 수 없는 파일을 failed 디렉터리로 옮겨 보존한다. 옮기지 못하면 지운다.</summary>
+    /// <summary>처리할 수 없는 파일을 failed 디렉터리로 옮기고 이전 격리본도 보존한다.</summary>
     public void MoveToFailed(string path)
     {
+        Directory.CreateDirectory(FailedDirectory);
+        string destination = Path.Combine(FailedDirectory, Path.GetFileName(path));
         try
         {
-            Directory.CreateDirectory(FailedDirectory);
-            File.Move(path, Path.Combine(FailedDirectory, Path.GetFileName(path)), true);
+            File.Move(path, destination);
         }
-        catch (IOException)
+        catch (IOException) when (File.Exists(destination))
         {
-            File.Delete(path);
+            File.Move(path, $"{destination}.{Guid.NewGuid():N}");
         }
     }
 }
@@ -127,6 +130,7 @@ public sealed class InboxProcessor : BackgroundService
 {
     /// <summary>한 바퀴에 처리할 최대 파일 수. 밀려 있어도 이만큼마다 재구성해 대시보드가 너무 오래 멈춰 보이지 않게 한다.</summary>
     private const int MAX_FILES_PER_ROUND = 500;
+    private const int MAX_IO_RETRIES = 3;
 
     private static readonly JsonSerializerOptions _jsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -135,21 +139,38 @@ public sealed class InboxProcessor : BackgroundService
 
     private readonly UploadInbox _inbox;
     private readonly CsvSessionStore _store;
-    private readonly SessionSummary _summary;
     private readonly ServerOptions _options;
     private readonly ILogger<InboxProcessor> _logger;
+    private readonly Action<string> _rebuild;
+    private readonly Func<string, UploadSummary?> _upsert;
+    private readonly Dictionary<string, int> _ioFailures = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string? Session, string? Project)> _rejected = new(StringComparer.Ordinal);
 
     public InboxProcessor(UploadInbox inbox, CsvSessionStore store, SessionSummary summary, ServerOptions options, ILogger<InboxProcessor> logger)
+        : this(inbox, store, summary, options, logger, store.RebuildSession, id => summary.UpsertSession(id, store))
+    {
+    }
+
+    internal InboxProcessor(
+        UploadInbox inbox,
+        CsvSessionStore store,
+        SessionSummary summary,
+        ServerOptions options,
+        ILogger<InboxProcessor> logger,
+        Action<string> rebuild,
+        Func<string, UploadSummary?> upsert)
     {
         _inbox = inbox;
         _store = store;
-        _summary = summary;
         _options = options;
         _logger = logger;
+        _rebuild = rebuild;
+        _upsert = upsert;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        await Task.Yield();
         TimeSpan interval = TimeSpan.FromSeconds(Math.Max(0.1, _options.InboxProcessIntervalSeconds));
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -159,6 +180,12 @@ public sealed class InboxProcessor : BackgroundService
                 int processed = ProcessRound();
                 if (processed >= MAX_FILES_PER_ROUND)
                 {
+                    continue;
+                }
+
+                if (_inbox.CountPending() > 0)
+                {
+                    await _inbox.WaitForArrivalAsync(interval, stoppingToken);
                     continue;
                 }
 
@@ -178,7 +205,7 @@ public sealed class InboxProcessor : BackgroundService
                 {
                     await Task.Delay(interval, stoppingToken);
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
                     break;
                 }
@@ -187,87 +214,178 @@ public sealed class InboxProcessor : BackgroundService
     }
 
     /// <summary>
-    /// 수신함 파일을 한 바퀴 처리한다. 처리한 파일 수를 반환한다.
-    /// 파일 하나의 실패는 그 파일만 failed로 옮기고 나머지는 계속 처리한다.
+    /// 수신함에서 처리를 마쳐 삭제하거나 격리한 파일 수를 반환한다.
     /// </summary>
-    private int ProcessRound()
+    internal int ProcessRound()
     {
-        List<string> files = _inbox.ListPending(MAX_FILES_PER_ROUND);
-        if (files.Count == 0)
+        HashSet<string> blockedSessions = new(StringComparer.Ordinal);
+        HashSet<string> unreadableProjects = new(StringComparer.Ordinal);
+        foreach (string[] files in _inbox.ListPending(int.MaxValue).Chunk(MAX_FILES_PER_ROUND))
         {
-            return 0;
-        }
-
-        Dictionary<string, (int Parts, int Entries)> touched = new(StringComparer.Ordinal);
-        foreach (string path in files)
-        {
-            UploadBatch? batch = TryLoad(path, out byte[] body);
-            if (batch is null)
+            Dictionary<string, List<(string Path, int Entries)>> saved = new(StringComparer.Ordinal);
+            int completed = 0;
+            foreach (string path in files)
             {
-                _inbox.MoveToFailed(path);
-                continue;
+                if (_rejected.TryGetValue(path, out var barrier))
+                {
+                    if (TryQuarantine(path))
+                        completed++;
+                    else if (barrier.Session is not null)
+                        blockedSessions.Add(barrier.Session);
+                    else if (barrier.Project is not null)
+                        unreadableProjects.Add(barrier.Project);
+                    continue;
+                }
+
+                UploadBatch? batch = null;
+                try
+                {
+                    batch = LoadBatch(path, out byte[] body);
+                    if (blockedSessions.Contains(batch.SessionId) || unreadableProjects.Contains(batch.Project))
+                        continue;
+
+                    _store.SavePartFiles(batch, body, UploadInbox.IsGzipFile(path));
+                    _ioFailures.Remove(path);
+                    if (!saved.TryGetValue(batch.SessionId, out var parts))
+                    {
+                        parts = new();
+                        saved.Add(batch.SessionId, parts);
+                    }
+                    parts.Add((path, batch.Entries?.Length ?? 0));
+                }
+                catch (Exception ex) when (ex is InvalidDataException or JsonException or SessionOwnershipException)
+                {
+                    _logger.LogWarning(ex, "수신함 파일 거부 {File}", path);
+                    _rejected[path] = default;
+                    if (TryQuarantine(path))
+                        completed++;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    int failures = _ioFailures.GetValueOrDefault(path) + 1;
+                    _ioFailures[path] = failures;
+                    _logger.LogWarning(ex, "수신함 파일 입출력 실패 {File}, 시도 {Attempt}", path, failures);
+                    string? unreadableProject = batch is null ? UploadInbox.ProjectOf(path) : null;
+                    if (failures > MAX_IO_RETRIES)
+                    {
+                        _rejected[path] = (batch?.SessionId, unreadableProject);
+                        if (TryQuarantine(path))
+                        {
+                            completed++;
+                            continue;
+                        }
+                    }
+
+                    if (batch is not null)
+                    {
+                        blockedSessions.Add(batch.SessionId);
+                    }
+                    else if (unreadableProject is not null)
+                    {
+                        // 수신함 이름에는 세션 ID가 없다. 읽거나 격리할 때까지 프로젝트의 순서를 보존한다.
+                        unreadableProjects.Add(unreadableProject);
+                    }
+                }
+                catch (Exception ex) when (batch is not null)
+                {
+                    _logger.LogError(ex, "세션 파트 저장 실패 {SessionId}, 파일 {File}", batch.SessionId, path);
+                    blockedSessions.Add(batch.SessionId);
+                }
             }
 
-            // 프로젝트는 업로드 키로 서버가 정한 값만 쓴다. 클라이언트가 JSON에 넣은 값은 버린다.
-            batch.Project = UploadInbox.ProjectOf(path);
+            foreach (var (sessionId, parts) in saved)
+            {
+                if (blockedSessions.Contains(sessionId))
+                    continue;
+                int deleted = CommitSession(sessionId, parts);
+                completed += deleted;
+                if (deleted < parts.Count)
+                    blockedSessions.Add(sessionId);
+            }
 
-            _store.SavePartFiles(batch, body, UploadInbox.IsGzipFile(path));
-            File.Delete(path);
-
-            int entries = batch.Entries?.Length ?? 0;
-            touched[batch.SessionId] = touched.TryGetValue(batch.SessionId, out (int Parts, int Entries) count)
-                ? (count.Parts + 1, count.Entries + entries)
-                : (1, entries);
+            // 앞 묶음 전체가 보류되면 뒤쪽 세션에도 이번 바퀴에 처리 기회를 준다.
+            if (completed > 0)
+                return completed;
         }
 
-        foreach ((string sessionId, (int parts, int entries)) in touched)
-        {
-            _store.RebuildSession(sessionId);
-            UploadSummary info = _summary.UpsertSession(sessionId, _store) ?? new UploadSummary();
-            Console.WriteLine($"processed session={sessionId} parts={parts} entries={entries} total={info.Total} month={info.Month} endedCleanly={info.EndedCleanly}");
-        }
-
-        return files.Count;
+        return 0;
     }
 
-    /// <summary>
-    /// 수신함 파일을 읽어 배치로 해석한다. gzip 해제·JSON 역직렬화·sessionId·partIndex 검사를 한다.
-    /// 처리할 수 없는 파일이면 null을 반환하고 이유를 로그로 남긴다.
-    /// </summary>
-    private UploadBatch? TryLoad(string path, out byte[] body)
+    private int CommitSession(string sessionId, List<(string Path, int Entries)> parts)
     {
-        body = File.ReadAllBytes(path);
+        int deleted = 0;
         try
         {
-            byte[] json = UploadInbox.IsGzipFile(path) ? GzipDecompress(body) : body;
-            UploadBatch? batch = JsonSerializer.Deserialize<UploadBatch>(json, _jsonOptions);
-            if (batch is null || !CsvSessionStore.IsValidSessionId(batch.SessionId))
+            _rebuild(sessionId);
+            UploadSummary? info = _upsert(sessionId);
+            if (info is null)
             {
-                _logger.LogWarning("수신함 파일 거부(sessionId 누락 또는 잘못됨): {File}", Path.GetFileName(path));
-                return null;
+                _logger.LogWarning("세션 요약 누락 {SessionId}", sessionId);
+                return 0;
             }
 
-            if (batch.PartIndex < 0 || batch.PartIndex > CsvSessionStore.MaxPartIndex)
+            long entries = 0;
+            foreach ((string path, int entryCount) in parts)
             {
-                _logger.LogWarning("수신함 파일 거부(partIndex 범위 밖 {PartIndex}): {File}", batch.PartIndex, Path.GetFileName(path));
-                return null;
+                File.Delete(path);
+                deleted++;
+                entries += entryCount;
             }
-
-            return batch;
+            Console.WriteLine($"processed session={sessionId} parts={deleted} entries={entries} total={info.Total} month={info.Month} endedCleanly={info.EndedCleanly}");
         }
-        catch (Exception exception) when (exception is InvalidDataException or JsonException)
+        catch (Exception ex)
         {
-            _logger.LogWarning("수신함 파일 거부({Reason}): {File}", exception.GetType().Name, Path.GetFileName(path));
-            return null;
+            _logger.LogError(ex, "세션 커밋 실패 {SessionId}, 남은 파일 {Pending}", sessionId, parts.Count - deleted);
+        }
+
+        return deleted;
+    }
+
+    private bool TryQuarantine(string path)
+    {
+        try
+        {
+            _inbox.MoveToFailed(path);
+            _rejected.Remove(path);
+            _ioFailures.Remove(path);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarning(ex, "수신함 파일 격리 실패 {File}", path);
+            return false;
         }
     }
 
-    private static byte[] GzipDecompress(byte[] compressed)
+    private UploadBatch LoadBatch(string path, out byte[] body)
+    {
+        body = StorageFile.ReadBytes(path);
+        byte[] json = UploadInbox.IsGzipFile(path) ? GzipDecompress(body, _options.MaxDecompressedBytes) : body;
+        UploadBatch? batch = JsonSerializer.Deserialize<UploadBatch>(json, _jsonOptions);
+        if (batch is null || !CsvSessionStore.IsValidSessionId(batch.SessionId))
+            throw new InvalidDataException("세션 ID가 잘못되었습니다.");
+        if (batch.PartIndex < 0 || batch.PartIndex > CsvSessionStore.MaxPartIndex)
+            throw new InvalidDataException("파트 번호가 범위를 벗어났습니다.");
+        if (batch.Entries?.Any(entry => entry is null) == true || batch.Metrics?.Any(metric => metric is null) == true)
+            throw new InvalidDataException("비어 있는 로그 또는 지표 항목이 있습니다.");
+
+        batch.Project = UploadInbox.ProjectOf(path);
+        return batch;
+    }
+
+    private static byte[] GzipDecompress(byte[] compressed, long maxDecompressedBytes)
     {
         using MemoryStream input = new(compressed);
         using System.IO.Compression.GZipStream gzip = new(input, System.IO.Compression.CompressionMode.Decompress);
         using MemoryStream output = new();
-        gzip.CopyTo(output);
+        byte[] buffer = new byte[64 * 1024];
+        int read;
+        while ((read = gzip.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            if (output.Length + read > maxDecompressedBytes)
+                throw new InvalidDataException("압축 해제 크기가 상한을 초과했습니다.");
+            output.Write(buffer, 0, read);
+        }
         return output.ToArray();
     }
 }

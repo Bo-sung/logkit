@@ -12,6 +12,9 @@ public sealed class ApiKeyAuth
     /// <summary>업로드 요청의 프로젝트 이름을 HttpContext.Items에 담는 키. 값이 없으면 프로젝트 없는 요청이다.</summary>
     public const string ProjectItem = "LogProject";
 
+    /// <summary>프로젝트 열람 키로 온 조회 요청의 프로젝트 이름을 HttpContext.Items에 담는 키. 값이 없으면 제한 없는 조회다.</summary>
+    public const string ReadScopeItem = "LogReadScope";
+
     private readonly RequestDelegate _next;
     private readonly ApiKeys _keys;
 
@@ -55,9 +58,20 @@ public sealed class ApiKeyAuth
             {
                 context.Items[ProjectItem] = project;
             }
+
+            if (role == ApiRole.Read && _keys.ReadScopeFor(provided) is { } scope)
+            {
+                context.Items[ReadScopeItem] = scope;
+            }
         }
 
         await _next(context);
+    }
+
+    /// <summary>프로젝트 열람 키로 온 요청이면 그 프로젝트 이름을, 제한 없는 요청이면 null을 돌려준다.</summary>
+    public static string? ReadScopeOf(HttpContext context)
+    {
+        return context.Items[ReadScopeItem] as string;
     }
 
     /// <summary>

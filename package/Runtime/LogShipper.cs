@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Threading;
 
 using UnityEngine;
 
@@ -39,18 +40,23 @@ namespace LogKit
         private readonly object _shipLock = new object();
         private readonly string _filePath;
         private readonly string _progressPath;
+        private readonly Action<UploadOutcome> _onUpload;
 
         private LogSessionHeader _header;
         private long _offset;
         private int _nextPart;
         private bool _loaded;
+        private volatile bool _closed;
 
         public string FilePath => _filePath;
 
-        public LogShipper(string filePath)
+        public LogShipper(string filePath) : this(filePath, null) { }
+
+        internal LogShipper(string filePath, Action<UploadOutcome> onUpload)
         {
             _filePath = filePath;
             _progressPath = LogFileWriter.GetProgressPathFor(filePath);
+            _onUpload = onUpload;
         }
 
         /// <summary>
@@ -58,10 +64,15 @@ namespace LogKit
         /// final이 true면 기록이 끝난 파일로 보고 줄바꿈 없는 꼬리까지 소비하며, 정상 종료인데 보낼 항목이 없으면 빈 파트 하나를 보내
         /// 종료 여부(endedCleanly)와 최신 지표를 서버에 남긴다. final이 아니면 새 항목이 있을 때만 보낸다.
         /// </summary>
-        public ShipResult Ship(LogUploader uploader, bool final, bool endedCleanly)
+        public ShipResult Ship(LogUploader uploader, bool final, bool endedCleanly) =>
+            Ship(uploader, final, endedCleanly, out _);
+
+        internal ShipResult Ship(LogUploader uploader, bool final, bool endedCleanly, out int statusCode)
         {
+            statusCode = 0;
             lock (_shipLock)
             {
+                if (_closed) return ShipResult.NotReady;
                 if (uploader == null)
                     return ShipResult.Failed;
                 if (!File.Exists(_filePath))
@@ -69,26 +80,28 @@ namespace LogKit
                 if (!_loaded && !TryLoad())
                     return final ? ShipResult.Rejected : ShipResult.NotReady;
 
-                MetricSample[] metrics = ReadMetrics();
-                bool sentAny = false;
+                bool hasMetrics = TryReadMetrics(out MetricSample[] metrics);
                 while (true)
                 {
                     if (!SessionFileReader.TryReadFrom(_filePath, _offset, MAX_PART_ENTRIES, MAX_PART_BYTES, final,
                             out LogEntry[] entries, out long consumed, out bool hasMore))
                         return ShipResult.Failed;
 
-                    // 마무리 때 보낼 항목이 없으면 정상 종료 표시나 지표를 남기려고 빈 파트를 보낸다.
-                    // 크래시 세션을 다음 기동에 정리할 때는 이미 보낸 파트가 있으면 굳이 보내지 않는다.
-                    bool sendEmptyFinal = final && !sentAny && !hasMore && entries.Length == 0 && (endedCleanly || _nextPart == 0);
+                    // 최대 건수와 파일 끝이 일치할 때 읽기기는 다음 줄이 있을 수 있다고 보고한다.
+                    if (final && hasMore && _offset + consumed == new FileInfo(_filePath).Length)
+                        hasMore = false;
+
+                    bool sendEmptyFinal = final && !hasMore && entries.Length == 0 && (endedCleanly || hasMetrics || _nextPart == 0);
                     if (entries.Length > 0 || sendEmptyFinal)
                     {
-                        UploadResult result = uploader.Upload(CreateBatch(entries, metrics, final && endedCleanly));
-                        if (result == UploadResult.Rejected)
+                        UploadOutcome outcome = uploader.UploadDetailed(CreateBatch(entries, metrics, final && !hasMore && endedCleanly));
+                        statusCode = outcome.statusCode;
+                        _onUpload?.Invoke(outcome);
+                        if (outcome.result == UploadResult.Rejected)
                             return ShipResult.Rejected;
-                        if (result != UploadResult.Success)
+                        if (outcome.result != UploadResult.Success)
                             return ShipResult.Failed;
                         _nextPart++;
-                        sentAny = true;
                     }
 
                     // 파싱할 수 없는 줄만 있던 구간도 진행 위치는 넘긴다.
@@ -98,10 +111,26 @@ namespace LogKit
                         SaveProgress();
                     }
 
-                    if (!hasMore)
+                    // 복구 세션은 마지막 기록 이후에 바뀐 지표도 별도 마무리 파트로 전송한다.
+                    if (!hasMore && !(final && !endedCleanly && hasMetrics && entries.Length > 0))
                         return ShipResult.Sent;
                 }
             }
+        }
+
+        internal void ReleaseWhenIdle(LogFileWriter writer)
+        {
+            _closed = true;
+            if (Monitor.TryEnter(_shipLock))
+            {
+                try { writer.ReleaseLock(); }
+                finally { Monitor.Exit(_shipLock); }
+                return;
+            }
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                lock (_shipLock) writer.ReleaseLock();
+            });
         }
 
         /// <summary>전송을 마친 세션의 로그·지표·진행 파일을 모두 지운다.</summary>
@@ -182,14 +211,11 @@ namespace LogKit
         }
 
         /// <summary>지표 파일을 읽는다. 구버전이 pending으로 바꿔 둔 지표 파일도 찾는다.</summary>
-        private MetricSample[] ReadMetrics()
+        private bool TryReadMetrics(out MetricSample[] metrics)
         {
             string metricsPath = LogFileWriter.GetMetricsPathFor(_filePath);
-            if (LogFileWriter.TryReadMetrics(metricsPath, out MetricSample[] metrics))
-                return metrics;
-            if (LogFileWriter.TryReadMetrics(metricsPath + LogFileWriter.PENDING_SUFFIX, out metrics))
-                return metrics;
-            return new MetricSample[0];
+            return LogFileWriter.TryReadMetrics(metricsPath, out metrics) ||
+                LogFileWriter.TryReadMetrics(metricsPath + LogFileWriter.PENDING_SUFFIX, out metrics);
         }
 
         private UploadBatch CreateBatch(LogEntry[] entries, MetricSample[] metrics, bool endedCleanly)

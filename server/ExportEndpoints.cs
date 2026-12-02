@@ -22,21 +22,31 @@ public static class ExportEndpoints
     /// GET /api/export/index 처리기. 저장된 모든 세션의 ID와 마지막 변경 시각(UTC, ISO 8601)을 돌려준다.
     /// 입력값은 없으며 200과 {generatedUtc, sessions:[{sessionId, updatedUtc}]} JSON을 반환한다.
     /// 세션 파일이 하나도 없는 항목은 목록에서 빠진다. project(쿼리)를 주면 그 프로젝트 세션만 돌려준다.
+    /// 프로젝트 열람 키면 project는 그 키의 프로젝트로 고정된다.
     /// </summary>
-    private static IResult HandleIndex(string? project, CsvSessionStore store, SessionSummary summary)
+    private static IResult HandleIndex(string? project, HttpContext context, CsvSessionStore store, SessionSummary summary)
     {
-        // 프로젝트 조건이 있으면 요약 행에 기록된 프로젝트로 거른다(요약이 없는 세션은 프로젝트를 알 수 없어 빠진다)
-        Dictionary<string, string>? projectOf = null;
+        project = ApiKeyAuth.ReadScopeOf(context) ?? project;
+
+        Dictionary<string, SessionRow>? latestRows = null;
         if (!string.IsNullOrEmpty(project))
         {
-            projectOf = summary.ListMonths().SelectMany(info => summary.GetMonthSessions(info.Month))
-                .ToDictionary(row => row.SessionId, row => row.Project, StringComparer.Ordinal);
+            latestRows = new(StringComparer.Ordinal);
+            // 월과 세션 행이 모두 최신순이므로 처음 만난 행이 FindSession의 선택과 같다.
+            foreach (MonthInfo month in summary.ListMonths())
+            {
+                foreach (SessionRow row in summary.GetMonthSessions(month.Month))
+                {
+                    latestRows.TryAdd(row.SessionId, row);
+                }
+            }
         }
 
         List<ExportIndexItem> sessions = new();
         foreach ((string sessionId, DateTime updated) in store.ListSessionChanges())
         {
-            if (projectOf is not null && (!projectOf.TryGetValue(sessionId, out string? owner) || owner != project))
+            if (latestRows is not null && (!latestRows.TryGetValue(sessionId, out SessionRow? row)
+                || row.Project != project || store.ReadMeta(sessionId)?.Project != project))
             {
                 continue;
             }
@@ -59,51 +69,56 @@ public static class ExportEndpoints
     /// GET /api/export/sessions/{sessionId}/csv 처리기. 세션의 통합 CSV를 스트림으로 내려준다.
     /// sessionId를 입력으로 사용하며 형식이 틀리면 400, 파일이 없으면 404를 반환한다.
     /// </summary>
-    private static IResult HandleCsv(string sessionId, CsvSessionStore store)
+    private static IResult HandleCsv(string sessionId, HttpContext context, CsvSessionStore store, SessionSummary summary)
     {
         if (!CsvSessionStore.IsValidSessionId(sessionId))
         {
             return Results.BadRequest(new { error = "invalid sessionId" });
         }
 
-        string path = store.SessionCsvPath(sessionId);
-        return File.Exists(path)
-            ? Results.Stream(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 16),
-                "text/csv; charset=utf-8", sessionId + ".csv")
-            : Results.NotFound();
+        if (!Program.CanReadSession(context, summary, store, sessionId))
+        {
+            return Results.NotFound();
+        }
+
+        return Program.StreamStorageFile(store.SessionCsvPath(sessionId), "text/csv; charset=utf-8", sessionId + ".csv");
     }
 
     /// <summary>
     /// GET /api/export/sessions/{sessionId}/meta 처리기. 세션 메타 JSON(앱 버전·플랫폼·시작/종료 시각)을 내려준다.
     /// sessionId를 입력으로 사용하며 형식이 틀리면 400, 파일이 없으면 404를 반환한다.
     /// </summary>
-    private static IResult HandleMeta(string sessionId, CsvSessionStore store)
+    private static IResult HandleMeta(string sessionId, HttpContext context, CsvSessionStore store, SessionSummary summary)
     {
         if (!CsvSessionStore.IsValidSessionId(sessionId))
         {
             return Results.BadRequest(new { error = "invalid sessionId" });
         }
 
-        string path = store.MetaPath(sessionId);
-        return File.Exists(path)
-            ? Results.File(path, "application/json; charset=utf-8", sessionId + ".meta.json")
-            : Results.NotFound();
+        if (!Program.CanReadSession(context, summary, store, sessionId))
+        {
+            return Results.NotFound();
+        }
+
+        return Program.StreamStorageFile(store.MetaPath(sessionId), "application/json; charset=utf-8", sessionId + ".meta.json");
     }
 
     /// <summary>
     /// GET /api/export/sessions/{sessionId}/metrics 처리기. 세션 지표 CSV(Count·Measure 누적)를 내려준다.
     /// sessionId를 입력으로 사용하며 형식이 틀리면 400, 파일이 없으면 404를 반환한다.
     /// </summary>
-    private static IResult HandleMetrics(string sessionId, CsvSessionStore store)
+    private static IResult HandleMetrics(string sessionId, HttpContext context, CsvSessionStore store, SessionSummary summary)
     {
         if (!CsvSessionStore.IsValidSessionId(sessionId))
         {
             return Results.BadRequest(new { error = "invalid sessionId" });
         }
 
-        string path = store.MetricsCsvPath(sessionId);
-        return File.Exists(path)
-            ? Results.File(path, "text/csv; charset=utf-8", sessionId + ".metrics.csv")
-            : Results.NotFound();
+        if (!Program.CanReadSession(context, summary, store, sessionId))
+        {
+            return Results.NotFound();
+        }
+
+        return Program.StreamStorageFile(store.MetricsCsvPath(sessionId), "text/csv; charset=utf-8", sessionId + ".metrics.csv");
     }
 }

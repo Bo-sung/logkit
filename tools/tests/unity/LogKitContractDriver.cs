@@ -1,0 +1,1076 @@
+// LogKit Unity 계약 실행 드라이버.
+//
+// 이 파일은 로컬에서 직접 실행하지 않는다. server/tests/UnityContractTests.cs 가
+// GUID 격리 임시 Unity 프로젝트를 만들고(Packages/manifest.json 에 com.team.logkit 를 file: 로 등록)
+// Assets/Editor/ 아래로 이 파일과 BuildFailureProbe.cs 를 복사한 뒤
+//   Unity.exe -batchmode -nographics -projectPath <temp> -executeMethod LogKitContractDriver.Run -logFile <log>
+// 로 호출한다. -executeMethod 인자와 일치하도록 클래스는 이름공간 없이 전역 범위에 선언한다.
+//
+// 결과는 LOGKIT_CONTRACT_RESULT_PATH 에 JSON 리포트로 쓰고 EditorApplication.Exit(0|1) 로 끝낸다.
+// 테스트용 값은 contract- 접두사와 LOGKIT_CONTRACT_PROBE_KEY 로 넘겨받는 더미 키만 쓴다.
+// 운영에서 쓰는 키·프로젝트 별명은 이 파일에 등장하지 않는다.
+//
+// LogKit.Editor 어셈블리는 autoReferenced = false 이고 LogKitBuildStep·LogKitBuildConfig 는 internal 이라
+// 컴파일 참조로 직접 닿지 않는다. 따라서 두 형식은 리플렉션으로 찾고, GameLogger(공개 API)는 직접 호출한다.
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Reflection;
+using System.Runtime.Serialization;
+using System.Text;
+using LogKit;
+using UnityEditor;
+using UnityEditor.Build.Reporting;
+using UnityEngine;
+
+/// <summary>
+/// Unity Editor 배치모드에서 LogKit 패키지의 계약(지표 입력 검증, 맵 캡처 직렬화, 빌드 단계의 비밀 파일 수명)을
+/// 실제로 호출해 확인하고 JSON 리포트를 남기는 실행 드라이버.
+/// </summary>
+public static class LogKitContractDriver
+{
+    /// <summary>결과 JSON을 쓸 경로. xUnit 쪽에서 넘긴다.</summary>
+    public const string ResultPathVariable = "LOGKIT_CONTRACT_RESULT_PATH";
+
+    /// <summary>예외·로그에 키가 흘러나오지 않는지 확인할 더미 업로드 키의 환경변수 이름.</summary>
+    public const string ProbeKeyVariable = "LOGKIT_CONTRACT_PROBE_KEY";
+
+    /// <summary>LOGKIT_FAIL_BUILD_PROBE 의 값. "1"일 때만 BuildFailureProbe가 실패 경로를 재현한다.</summary>
+    public const string FailProbeVariable = "LOGKIT_FAIL_BUILD_PROBE";
+
+    private const string DefaultProbeKey = "contract-probe-key";
+    private const string NonLocalHost = "contract-target.invalid";
+    private const int DetailLimit = 220;
+
+    private static readonly List<CheckResult> Checks = new List<CheckResult>();
+
+    private static string _probeKey = DefaultProbeKey;
+
+    /// <summary>리플렉션으로 만든 격리 로거. 실행 중에 GC 최종화 대상으로 만들지 않도록 끝까지 붙든다.</summary>
+    private static object _isolatedLogger;
+
+    /// <summary>Unity가 낸 로그 메시지 안의 더미 키 노출 횟수.</summary>
+    private static int _capturedMessages;
+
+    private static int _capturedLeaks;
+
+    /// <summary>하나의 검증 항목(이름·합부·설명)을 리포트에 담는 직렬화 봉투.</summary>
+    [Serializable]
+    private sealed class CheckResult
+    {
+        public string name = string.Empty;
+        public bool passed;
+        public string detail = string.Empty;
+    }
+
+    /// <summary>드라이버 실행 결과를 통째로 담는 리포트.</summary>
+    [Serializable]
+    private sealed class ContractReport
+    {
+        public bool ok;
+        public string driver = string.Empty;
+        public string unityVersion = string.Empty;
+        public string projectPath = string.Empty;
+        public CheckResult[] checks = new CheckResult[0];
+    }
+
+    /// <summary>
+    /// 맵 범위 JSON의 전선 규약. 대시보드가 JSON.parse로 읽는 필드 이름과 같게 유지한 거울형으로,
+    /// 패키지의 private 메타데이터 형식을 직접 참조하지 않고도 왕복을 확인한다.
+    /// 값은 JsonUtility 가 채우므로 이 파일에서 대입 문장이 없다(값 초기화로 그 사실을 밝혀 둔다).
+    /// </summary>
+    [Serializable]
+    private sealed class BoundsWireShape
+    {
+        public string scene = string.Empty;
+        public float minX = 0f;
+        public float maxX = 0f;
+        public float minZ = 0f;
+        public float maxZ = 0f;
+        public float cutHeight = 0f;
+        public int resolution = 0;
+        public string source = string.Empty;
+    }
+
+    /// <summary>-executeMethod 진입점. 모든 검사를 돌리고 결과를 디스크에 남긴 뒤 종료한다.</summary>
+    public static void Run()
+    {
+        _probeKey = (Environment.GetEnvironmentVariable(ProbeKeyVariable) ?? string.Empty).Trim();
+        if (_probeKey.Length == 0)
+        {
+            _probeKey = DefaultProbeKey;
+        }
+
+        Application.logMessageReceived += OnUnityLogMessage;
+        try
+        {
+            RunGroup("measure", RunMeasureChecks);
+            RunGroup("mapTopView", RunMapCaptureChecks);
+            RunGroup("buildStep", RunBuildStepChecks);
+            RunUnityDxChecks();
+            Record("logging.noSecretInUnityLog", _capturedLeaks == 0,
+                _capturedMessages + " messages captured, " + _capturedLeaks + " contained the probe key");
+        }
+        finally
+        {
+            Application.logMessageReceived -= OnUnityLogMessage;
+            GC.KeepAlive(_isolatedLogger);
+            _isolatedLogger = null;
+        }
+
+        int failed = 0;
+        foreach (CheckResult check in Checks)
+        {
+            if (!check.passed)
+            {
+                failed++;
+            }
+        }
+
+        ContractReport report = new ContractReport
+        {
+            ok = failed == 0,
+            driver = "LogKitContractDriver",
+            unityVersion = Application.unityVersion,
+            projectPath = Application.dataPath,
+            checks = Checks.ToArray(),
+        };
+
+        string reportPath = (Environment.GetEnvironmentVariable(ResultPathVariable) ?? string.Empty).Trim();
+        if (reportPath.Length == 0)
+        {
+            Debug.LogError("[LogKitContract] " + ResultPathVariable + "가 비어 결과 리포트를 쓰지 못했습니다.");
+            EditorApplication.Exit(1);
+            return;
+        }
+
+        try
+        {
+            WriteReport(reportPath, report);
+        }
+        catch (Exception exception)
+        {
+            Debug.LogError("[LogKitContract] 리포트 쓰기 실패: " + exception.GetType().Name);
+            EditorApplication.Exit(1);
+            return;
+        }
+
+        Debug.Log("[LogKitContract] checks=" + Checks.Count + " failed=" + failed + " report=" + Path.GetFileName(reportPath));
+        EditorApplication.Exit(failed == 0 ? 0 : 1);
+    }
+
+    /// <summary>검사 무리에서 예상 밖의 예외가 나와도 나머지 검사가 이어지도록 한 그룹만 실패로 남긴다.</summary>
+    private static void RunGroup(string group, Action body)
+    {
+        try
+        {
+            body();
+        }
+        catch (Exception exception)
+        {
+            Record(group + ".unexpectedException", false, Describe(exception));
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------
+    // 1) GameLogger.Measure: 비유한값이 지표에 아무 흔적도 남기지 않는지
+    // ------------------------------------------------------------------------------------------------
+
+    private static void RunMeasureChecks()
+    {
+        const string finiteKey = "contract-metric-finite";
+        const string nonFiniteKey = "contract-metric-nonfinite";
+
+        Type loggerType = typeof(GameLogger);
+        FieldInfo metricsField = loggerType.GetField("_metrics", BindingFlags.Instance | BindingFlags.NonPublic);
+        FieldInfo instanceField = loggerType.GetField("_instance", BindingFlags.Static | BindingFlags.NonPublic);
+
+        if (metricsField == null || instanceField == null)
+        {
+            Record("measure.reflectionAvailable", false,
+                "_metrics=" + (metricsField != null) + " _instance=" + (instanceField != null));
+            return;
+        }
+
+        Record("measure.metricsAreDictionary", typeof(IDictionary).IsAssignableFrom(metricsField.FieldType),
+            metricsField.FieldType.Name);
+
+        // 비활성 GameObject에 AddComponent하면 UnityEngine.Object의 네이티브 포인터가 유효하면서도
+        // Awake/OnEnable이 호출되지 않아 워커·네트워크·디스크 부작용 없이 Measure만 격리 검증할 수 있다.
+        GameObject holder = new GameObject("LogKitContractProbe");
+        holder.hideFlags = HideFlags.HideAndDontSave;
+        holder.SetActive(false);
+        GameLogger probe = holder.AddComponent<GameLogger>();
+        _isolatedLogger = probe;
+
+        IDictionary metrics = (IDictionary)metricsField.GetValue(probe);
+        instanceField.SetValue(null, probe);
+
+        try
+        {
+            Record("measure.startedWithEmptyMetrics", metrics.Count == 0, "keys=" + metrics.Count);
+
+            // 유한값과 비유한값을 번갈아 넣는다. 비유한값은 횟수에도 합계에도 들어오면 안 된다.
+            GameLogger.Measure(finiteKey, 1.5);
+            GameLogger.Measure(finiteKey, double.NaN);
+            GameLogger.Measure(finiteKey, -0.5);
+            GameLogger.Measure(finiteKey, double.PositiveInfinity);
+            GameLogger.Measure(finiteKey, 0.0);
+            GameLogger.Measure(finiteKey, double.NegativeInfinity);
+
+            long count;
+            double sum;
+            bool present = TryReadAccumulator(metrics, finiteKey, out count, out sum);
+            Record("measure.finiteValuesAccumulate", present && count == 3L && Nearly(sum, 1.0),
+                "count=" + count.ToString(CultureInfo.InvariantCulture)
+                + " sum=" + sum.ToString("0.####", CultureInfo.InvariantCulture)
+                + " expectedCount=3 expectedSum=1");
+
+            GameLogger.Measure(nonFiniteKey, double.NaN);
+            GameLogger.Measure(nonFiniteKey, double.PositiveInfinity);
+            GameLogger.Measure(nonFiniteKey, double.NegativeInfinity);
+
+            bool nonFiniteKeyExists = metrics.Contains(nonFiniteKey);
+            Record("measure.nonFiniteCreatesNoKey", !nonFiniteKeyExists, "key=" + nonFiniteKey + " exists=" + nonFiniteKeyExists);
+            Record("measure.metricKeyCountStaysOne", metrics.Count == 1, "keys=" + metrics.Count);
+            Record("measure.sumStaysFinite", !double.IsNaN(sum) && !double.IsInfinity(sum),
+                "sum=" + sum.ToString("0.####", CultureInfo.InvariantCulture));
+
+            GameLogger.Measure(string.Empty, 2.5);
+            Record("measure.emptyKeyCreatesNothing", metrics.Count == 1, "keys=" + metrics.Count);
+
+            TryReadAccumulator(metrics, finiteKey, out count, out sum);
+            Record("measure.invalidKeyDidNotPolluteFirstKey", count == 3L && Nearly(sum, 1.0),
+                "count=" + count.ToString(CultureInfo.InvariantCulture)
+                + " sum=" + sum.ToString("0.####", CultureInfo.InvariantCulture));
+        }
+        finally
+        {
+            instanceField.SetValue(null, null);
+            _isolatedLogger = null;
+            if (holder != null)
+            {
+                UnityEngine.Object.DestroyImmediate(holder);
+            }
+        }
+    }
+
+    private static bool TryReadAccumulator(IDictionary metrics, string key, out long count, out double sum)
+    {
+        count = -1L;
+        sum = double.NaN;
+        if (!metrics.Contains(key))
+        {
+            return false;
+        }
+
+        object accumulator = metrics[key];
+        if (accumulator == null)
+        {
+            return false;
+        }
+
+        Type type = accumulator.GetType();
+        count = Convert.ToInt64(ReadField(type, accumulator, "count"), CultureInfo.InvariantCulture);
+        sum = Convert.ToDouble(ReadField(type, accumulator, "sum"), CultureInfo.InvariantCulture);
+        return true;
+    }
+
+    private static void RunUnityDxChecks()
+    {
+        RunGroup("dx.localConfig", CheckLocalConfig);
+        RunGroup("dx.logger", CheckLoggerExtensionsAndReset);
+        RunGroup("dx.sessionLock", CheckSessionLock);
+        RunGroup("dx.controlWindow", CheckControlWindow);
+    }
+
+    private static void CheckLocalConfig()
+    {
+        const string url = "http://logkit.example.invalid:5000/api/logs";
+        const string handoff = "UPLOAD_KEY=dummy-up-key\nREAD_KEY=dummy-read-key\n" + url;
+        bool parsed = LogKitLocalConfig.TryParseHandoffText(handoff, out string serverUrl, out string uploadKey);
+        Record("dx.localConfig.handoffUrl", parsed && serverUrl == url, "parsed=" + parsed);
+        Record("dx.localConfig.handoffUploadKey", parsed && uploadKey == "dummy-up-key", "UPLOAD_KEY 선택");
+
+        string path = Path.Combine(Directory.GetParent(Application.dataPath).FullName, "UserSettings", "LogKitLocal.json");
+        var config = new LogKitLocalConfig { serverUrl = url, apiKey = "dummy-up-key", uploadInEditor = false };
+        try
+        {
+            LogKitLocalConfig.Save(config);
+            Record("dx.localConfig.fileCreated", File.Exists(path), "UserSettings/LogKitLocal.json");
+            byte[] bytes = File.ReadAllBytes(path);
+            bool hasBom = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
+            Record("dx.localConfig.noUtf8Bom", !hasBom, "bytes=" + bytes.Length);
+
+            LogKitLocalConfig loaded = LogKitLocalConfig.Load();
+            Record("dx.localConfig.roundTrip", loaded != null && loaded.serverUrl == config.serverUrl
+                && loaded.apiKey == config.apiKey && loaded.uploadInEditor == config.uploadInEditor, "저장한 세 필드 복원");
+            LogKitLocalConfig.Delete();
+            Record("dx.localConfig.deleted", !File.Exists(path) && LogKitLocalConfig.Load() == null, "삭제 후 설정 없음");
+        }
+        finally
+        {
+            LogKitLocalConfig.Delete();
+        }
+    }
+
+    private static void CheckLoggerExtensionsAndReset()
+    {
+        Type type = typeof(GameLogger);
+        const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
+        FieldInfo instance = type.GetField("_instance", flags);
+        FieldInfo quitting = type.GetField("_quitting", flags);
+        MethodInfo reset = type.GetMethod("ResetStaticState", flags);
+        object previousInstance = instance.GetValue(null);
+        object previousQuitting = quitting.GetValue(null);
+        var holder = new GameObject("LogKitDxContractProbe");
+        try
+        {
+            holder.SetActive(false);
+            GameLogger probe = holder.AddComponent<GameLogger>();
+            instance.SetValue(null, probe);
+
+            using (MeasureScopeToken scope = GameLogger.MeasureScope("dx-scope"))
+            {
+                scope.Dispose(); // using 종료 시 두 번째 Dispose 호출
+            }
+            var metrics = (IDictionary)ReadField(type, probe, "_metrics");
+            bool present = TryReadAccumulator(metrics, "dx-scope", out long count, out double sum);
+            Record("dx.logger.scopeCount", present && count == 1, "count=" + count);
+            Record("dx.logger.scopeDuration", present && sum >= 0 && !double.IsInfinity(sum) && !double.IsNaN(sum),
+                "sum=" + sum.ToString(CultureInfo.InvariantCulture));
+
+            CategoryLogger log = GameLogger.For("DxCat");
+            var warnSample = new MetricSample { key = "k", count = 1, sum = 2 };
+            var errorSample = new MetricSample { key = "k2", count = 1, sum = 3 };
+            log.Info("m1");
+            log.Warn("m2", warnSample);
+            GameLogger.Error("DxCat", "m3", errorSample);
+            LogEntry[] entries = ((Queue<LogEntry>)ReadField(type, probe, "_queue")).ToArray();
+            Record("dx.logger.infoQueued", entries.Length >= 1 && entries[0].category == "DxCat"
+                && entries[0].message == "m1" && entries[0].level == "Info", "entries=" + entries.Length);
+            Record("dx.logger.warnQueued", entries.Length >= 2 && entries[1].category == "DxCat"
+                && entries[1].message == "m2" && entries[1].level == "Warning"
+                && entries[1].dataJson == JsonUtility.ToJson(warnSample), "entries=" + entries.Length);
+            Record("dx.logger.errorQueued", entries.Length == 3 && entries[2].category == "DxCat"
+                && entries[2].message == "m3" && entries[2].level == "Error"
+                && entries[2].dataJson == JsonUtility.ToJson(errorSample), "entries=" + entries.Length);
+
+            LogKitStatusSnapshot snapshot = GameLogger.GetStatusSnapshot();
+            Record("dx.logger.statusSnapshot", !snapshot.isInitialized && snapshot.queuedEntries == 3,
+                "queuedEntries=" + snapshot.queuedEntries);
+
+            quitting.SetValue(null, true);
+            reset.Invoke(null, null);
+            Record("dx.logger.resetQuitting", !(bool)quitting.GetValue(null), "_quitting 복구");
+            Record("dx.logger.resetInstance", instance.GetValue(null) == null, "_instance 해제");
+        }
+        finally
+        {
+            instance.SetValue(null, previousInstance);
+            quitting.SetValue(null, previousQuitting);
+            UnityEngine.Object.DestroyImmediate(holder);
+        }
+    }
+
+    private static void CheckSessionLock()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "logkit-dx-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string path;
+            using (var writer = new LogFileWriter(dir, "active-session"))
+            {
+                writer.WriteSession(new LogSessionHeader { sessionId = "active-session" });
+                path = writer.CurrentFilePath;
+                Record("dx.sessionLock.held", LogFileWriter.IsSessionLocked(path), "활성 세션 잠금");
+                Record("dx.sessionLock.excluded", !LogFileWriter.GetUploadableFilePaths(dir, "other-session").Contains(path),
+                    "다른 세션의 업로드 목록에서 제외");
+            }
+            Record("dx.sessionLock.released", !LogFileWriter.IsSessionLocked(path), "작성기 종료 후 잠금 해제");
+            Record("dx.sessionLock.uploadable", LogFileWriter.GetUploadableFilePaths(dir, "other-session").Contains(path),
+                "종료 후 다른 세션의 업로드 목록에 포함");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    private static void CheckControlWindow()
+    {
+        Type windowType = FindType("LogKit.EditorTools.LogKitControlWindow");
+        Record("dx.controlWindow.typeLoaded", windowType != null, "LogKitControlWindow");
+        if (windowType == null) return;
+
+        // Unity는 OnEnable 예외를 호출자에게 전달하지 않고 로그로만 남길 수 있다.
+        int errors = 0;
+        Application.LogCallback capture = (message, stack, type) =>
+        {
+            if (type == LogType.Error || type == LogType.Assert || type == LogType.Exception) errors++;
+        };
+        Application.logMessageReceived += capture;
+        ScriptableObject window = null;
+        try
+        {
+            window = ScriptableObject.CreateInstance(windowType);
+            Record("dx.controlWindow.initialized", window is EditorWindow && errors == 0, "errors=" + errors);
+        }
+        finally
+        {
+            Application.logMessageReceived -= capture;
+            if (window != null) UnityEngine.Object.DestroyImmediate(window);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------
+    // 2) MapTopViewCapture: 범위 JSON 왕복 + 레거시 API 키 EditorPrefs 회수(V05 계약)
+    // ------------------------------------------------------------------------------------------------
+
+    private static void RunMapCaptureChecks()
+    {
+        Type windowType = FindType("LogKit.EditorTools.MapTopViewCapture");
+        if (windowType == null)
+        {
+            Record("mapTopView.typeLoaded", false, "LogKit.Editor 어셈블리에서 MapTopViewCapture 를 찾지 못했다");
+            return;
+        }
+
+        Record("mapTopView.typeLoaded", true, windowType.Assembly.GetName().Name);
+
+        const string weirdScene = "scene\"a\\b\nc";
+        MethodInfo buildJson = windowType.GetMethod("BuildBoundsJson", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        if (buildJson == null)
+        {
+            Record("mapTopView.boundsJsonMethod", false, "private static BuildBoundsJson 을 찾지 못했다");
+            return;
+        }
+
+        string json = (string)buildJson.Invoke(null, new object[]
+        {
+            weirdScene, -12.5f, 37.25f, -4.5f, 20.5f, 3f, 2048,
+        });
+
+        bool escaped = json.IndexOf("\\\"", StringComparison.Ordinal) >= 0
+            && json.IndexOf("\\\\", StringComparison.Ordinal) >= 0
+            && json.IndexOf("\\n", StringComparison.Ordinal) >= 0;
+        Record("mapTopView.boundsJsonEscapesScene", escaped, "jsonLength=" + json.Length.ToString(CultureInfo.InvariantCulture));
+
+        BoundsWireShape wire = JsonUtility.FromJson<BoundsWireShape>(json);
+        bool roundTrips = wire != null
+            && wire.scene == weirdScene
+            && Nearly(wire.minX, -12.5f) && Nearly(wire.maxX, 37.25f)
+            && Nearly(wire.minZ, -4.5f) && Nearly(wire.maxZ, 20.5f)
+            && Nearly(wire.cutHeight, 3f)
+            && wire.resolution == 2048
+            && wire.source == "unity-capture";
+        Record("mapTopView.boundsJsonRoundTrip", roundTrips,
+            wire == null ? "FromJson returned null"
+                : "scene=" + Shorten(wire.scene) + " minX=" + wire.minX.ToString("0.###", CultureInfo.InvariantCulture)
+                  + " maxX=" + wire.maxX.ToString("0.###", CultureInfo.InvariantCulture)
+                  + " resolution=" + wire.resolution.ToString(CultureInfo.InvariantCulture)
+                  + " source=" + wire.source);
+
+        string prefix = ConstString(windowType, "Prefix");
+        if (prefix == null)
+        {
+            Record("mapTopView.prefPrefixAvailable", false, "const Prefix 를 찾지 못했다");
+            return;
+        }
+
+        Record("mapTopView.prefPrefixAvailable", prefix.StartsWith("LogKit.", StringComparison.Ordinal), "prefix=" + prefix);
+
+        string legacyApiKey = prefix + "apiKey";
+        string sentinelKey = prefix + "outputFolder";
+        EditorPrefs.SetString(legacyApiKey, _probeKey);
+        EditorPrefs.SetString(sentinelKey, "contract-maps-folder");
+
+        Record("mapTopView.legacyKeyPlanted", EditorPrefs.HasKey(legacyApiKey), "planted=" + EditorPrefs.HasKey(legacyApiKey));
+
+        object window = OpenWindow(windowType, out string strategy);
+        bool isolated = strategy == "isolated";
+        MethodInfo onEnable = windowType.GetMethod("OnEnable", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        MethodInfo onDisable = windowType.GetMethod("OnDisable", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
+        if (window == null || onEnable == null)
+        {
+            Record("mapTopView.onEnableContract", false,
+                "window=" + (window != null) + " OnEnable=" + (onEnable != null) + " strategy=" + strategy);
+        }
+        else
+        {
+            // CreateInstance 가 OnEnable 을 부르지 않는 Unity 경로에 대비해 계약 확인용으로 한 번 더 부른다.
+            // OnEnable 은 EditorPrefs 만 만지므로 중복 호출은 안전하다.
+            onEnable.Invoke(window, null);
+            Record("mapTopView.windowStrategy", true, strategy);
+            Record("mapTopView.legacyApiKeyRetractedOnEnable", !EditorPrefs.HasKey(legacyApiKey),
+                "hasKeyAfterOnEnable=" + EditorPrefs.HasKey(legacyApiKey));
+            Record("mapTopView.otherPrefsArePreserved", EditorPrefs.HasKey(sentinelKey),
+                "sentinel=" + sentinelKey + " still set=" + EditorPrefs.HasKey(sentinelKey));
+
+            if (isolated)
+            {
+                // 격리 대상은 폐기할 네이티브 개체가 없으므로 OnDisable 을 직접 부른다(값은 EditorPrefs 에 적히고 키는 회수된다).
+                if (onDisable != null)
+                {
+                    onDisable.Invoke(window, null);
+                }
+
+                Record("mapTopView.onDisableContract", onDisable != null,
+                    "OnDisable=" + (onDisable != null) + " strategy=" + strategy);
+            }
+            else
+            {
+                try
+                {
+                    UnityEngine.Object.DestroyImmediate((UnityEngine.Object)window);
+                }
+                catch (Exception exception)
+                {
+                    Record("mapTopView.windowClose", false, Describe(exception));
+                }
+            }
+
+            Record("mapTopView.legacyApiKeyStaysGoneAfterDisable", !EditorPrefs.HasKey(legacyApiKey),
+                "hasKeyAfterDisable=" + EditorPrefs.HasKey(legacyApiKey));
+        }
+
+        CleanupMapCapturePrefs(prefix);
+    }
+
+    /// <summary>
+    /// 배치모드에서도 쓸 수 있는 창 인스턴스를 만든다.
+    /// ScriptableObject.CreateInstance → 수명주기를 건너뛴 격리 대상 → EditorWindow.GetWindow 순서로 시도하고,
+    /// 어떤 경로를 택했는지 strategy 에 남긴다. 격리 대상도 OnEnable·OnDisable 본문(EditorPrefs 만 만진다)을
+    /// 그대로 실행하므로 레거시 키 회수 계약은 같은 방법으로 확인된다.
+    /// </summary>
+    private static object OpenWindow(Type windowType, out string strategy)
+    {
+        try
+        {
+            object window = ScriptableObject.CreateInstance(windowType);
+            if (window != null)
+            {
+                strategy = "CreateInstance";
+                return window;
+            }
+        }
+        catch (Exception)
+        {
+            // 배치모드·그래픽 장치 없음에서 창 생성이 실패할 수 있어 다음 경로로 넘어간다.
+        }
+
+        try
+        {
+            object isolated = FormatterServices.GetUninitializedObject(windowType);
+            PrimeStringFields(windowType, isolated);
+            strategy = "isolated";
+            return isolated;
+        }
+        catch (Exception isolatedFailure)
+        {
+            try
+            {
+                MethodInfo getWindow = typeof(EditorWindow).GetMethod("GetWindow", Type.EmptyTypes);
+                MethodInfo generic = getWindow == null ? null : getWindow.MakeGenericMethod(windowType);
+                if (generic != null)
+                {
+                    object window = generic.Invoke(null, null);
+                    if (window != null)
+                    {
+                        strategy = "GetWindow";
+                        return window;
+                    }
+                }
+            }
+            catch (Exception getWindowFailure)
+            {
+                Record("mapTopView.windowOpen", false, Describe(isolatedFailure) + " / " + Describe(getWindowFailure));
+                strategy = "failed";
+                return null;
+            }
+        }
+
+        strategy = "failed";
+        return null;
+    }
+
+    /// <summary>
+    /// 격리 대상의 문자열 필드만 빈 문자열로 채운다. 생성자를 건너뛰면 [SerializeField] 문자열이 null로 남아
+    /// OnEnable·OnDisable 의 EditorPrefs 호출이 ArgumentNullException 을 던질 수 있다.
+    /// 이 형식 자신에 선언된 필드만 건드리고 UnityEngine.Object 의 내부 필드는 건드리지 않는다.
+    /// </summary>
+    private static void PrimeStringFields(Type type, object target)
+    {
+        foreach (FieldInfo field in type.GetFields(BindingFlags.Instance | BindingFlags.DeclaredOnly | BindingFlags.NonPublic | BindingFlags.Public))
+        {
+            if (field.FieldType == typeof(string) && field.GetValue(target) == null)
+            {
+                field.SetValue(target, string.Empty);
+            }
+        }
+    }
+
+    private static void CleanupMapCapturePrefs(string prefix)
+    {
+        string[] keys = { "apiKey", "resolution", "cutHeight", "maxRendererSize", "padding", "brighten", "outputFolder", "serverUrl", "upload" };
+        foreach (string suffix in keys)
+        {
+            try
+            {
+                EditorPrefs.DeleteKey(prefix + suffix);
+            }
+            catch (Exception)
+            {
+                // 임시 프로젝트의 EditorPrefs 청소 실패는 계약 결과와 무관하므로 넘어간다.
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------
+    // 3) LogKitBuildStep: 전처리·후처리·실패 회수와 비밀 파일 수명
+    // ------------------------------------------------------------------------------------------------
+
+    private static void RunBuildStepChecks()
+    {
+        Type stepType = FindType("LogKit.EditorTools.LogKitBuildStep");
+        Type configType = FindType("LogKit.LogKitBuildConfig");
+        Type probeType = FindType("BuildFailureProbe");
+
+        if (stepType == null || configType == null)
+        {
+            Record("buildStep.typesLoaded", false,
+                "LogKitBuildStep=" + (stepType != null) + " LogKitBuildConfig=" + (configType != null));
+            return;
+        }
+
+        Record("buildStep.probeTypeLoaded", probeType != null,
+            "BuildFailureProbe=" + (probeType != null) + " step assembly=" + stepType.Assembly.GetName().Name);
+
+        string urlVariable = ConstString(stepType, "ServerUrlVariable");
+        string keyVariable = ConstString(stepType, "UploadKeyVariable");
+        string optionalVariable = ConstString(stepType, "OptionalVariable");
+        string allowVariable = ConstString(stepType, "AllowLocalhostVariable");
+        Record("buildStep.variablesExposed",
+            urlVariable != null && keyVariable != null && optionalVariable != null && allowVariable != null,
+            "url=" + urlVariable + " key=" + keyVariable + " optional=" + optionalVariable + " allow=" + allowVariable);
+
+        string resourceName = ConstString(configType, "RESOURCE_NAME");
+        if (string.IsNullOrEmpty(resourceName) || urlVariable == null)
+        {
+            Record("buildStep.contractNamesAvailable", false, "RESOURCE_NAME 또는 환경변수 이름을 읽지 못했다");
+            return;
+        }
+
+        Record("buildStep.contractNamesAvailable", resourceName.Length > 0, "resourceName=" + resourceName);
+
+        string resourcesDirectory = Path.Combine(Application.dataPath, "Resources");
+        string configPath = Path.Combine(resourcesDirectory, resourceName + ".json");
+        string assetsFolder = Application.dataPath;
+
+        object step = Activator.CreateInstance(stepType, true);
+        object probe = probeType != null ? Activator.CreateInstance(probeType, true) : null;
+        object buildReport = FormatterServices.GetUninitializedObject(typeof(BuildReport));
+
+        MethodInfo preprocess = stepType.GetMethod("OnPreprocessBuild");
+        MethodInfo postprocess = stepType.GetMethod("OnPostprocessBuild");
+        if (preprocess == null || postprocess == null)
+        {
+            Record("buildStep.hooksAvailable", false,
+                "OnPreprocessBuild=" + (preprocess != null) + " OnPostprocessBuild=" + (postprocess != null));
+            return;
+        }
+
+        Record("buildStep.hooksAvailable", true, "callbackOrder=" + ReadProperty(step, stepType, "callbackOrder"));
+
+        // 3-1) LOGKIT_OPTIONAL=1: 진입 즉시 잔류 비밀 파일을 회수한다.
+        ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
+        Environment.SetEnvironmentVariable(optionalVariable, "1");
+        Directory.CreateDirectory(resourcesDirectory);
+        File.WriteAllText(configPath, SeedConfigJson("http://" + NonLocalHost + ":5000/api/logs"), new UTF8Encoding(false));
+        Record("buildStep.plantedResidueExists", File.Exists(configPath), "residue=" + CountResidue(assetsFolder, resourceName));
+
+        Exception optionalFailure = InvokeHook(preprocess, step, buildReport);
+        Record("buildStep.optionalSkipsAndRetracesResidue", optionalFailure == null && CountResidue(assetsFolder, resourceName) == 0,
+            optionalFailure == null ? "residue=" + CountResidue(assetsFolder, resourceName) : Describe(optionalFailure));
+
+        // 3-2) LOGKIT_OPTIONAL 없이 변수 누락: 어떤 변수가 없는지 이름만 알려주고 키는 남기지 않는다.
+        ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
+        Environment.SetEnvironmentVariable(keyVariable, _probeKey);
+        Exception missingUrl = InvokeHook(preprocess, step, buildReport);
+        Record("buildStep.missingUrlFailsWithVariableName",
+            missingUrl != null && NameOf(missingUrl) == "BuildFailedException"
+            && Contains(missingUrl.Message, urlVariable) && !Contains(missingUrl.Message, _probeKey),
+            missingUrl == null ? "no exception" : "type=" + NameOf(missingUrl) + " namesUrlVariable=" + Contains(missingUrl.Message, urlVariable));
+
+        Environment.SetEnvironmentVariable(keyVariable, null);
+        Environment.SetEnvironmentVariable(urlVariable, "http://" + NonLocalHost + ":5000/api/logs");
+        Exception missingKey = InvokeHook(preprocess, step, buildReport);
+        Record("buildStep.missingKeyFailsWithoutLeakingIt",
+            missingKey != null && !Contains(missingKey.Message, _probeKey) && Contains(missingKey.Message, keyVariable),
+            missingKey == null ? "no exception" : "type=" + NameOf(missingKey) + " leaked=" + Contains(missingKey.Message, _probeKey));
+
+        // 3-3) 잘못된 URL 형식과 로컬 주소: LOGKIT_ALLOW_LOCALHOST 없이 거부.
+        ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
+        Environment.SetEnvironmentVariable(urlVariable, "contract url without scheme");
+        Environment.SetEnvironmentVariable(keyVariable, _probeKey);
+        Exception malformed = InvokeHook(preprocess, step, buildReport);
+        Record("buildStep.malformedUrlRejected",
+            malformed != null && NameOf(malformed) == "BuildFailedException" && CountResidue(assetsFolder, resourceName) == 0,
+            malformed == null ? "no exception" : "type=" + NameOf(malformed));
+
+        string[] localUrls =
+        {
+            "http://localhost:5000/api/logs",
+            "http://127.0.0.1:5000/api/logs",
+            "http://[::1]:5000/api/logs",
+            "http://0.0.0.0:5000/api/logs",
+        };
+
+        foreach (string url in localUrls)
+        {
+            ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
+            Environment.SetEnvironmentVariable(urlVariable, url);
+            Environment.SetEnvironmentVariable(keyVariable, _probeKey);
+            Exception local = InvokeHook(preprocess, step, buildReport);
+            Record("buildStep.localhostRejectedWithoutOptIn[" + HostOf(url) + "]",
+                local != null && NameOf(local) == "BuildFailedException"
+                && Contains(local.Message, allowVariable) && !Contains(local.Message, _probeKey)
+                && CountResidue(assetsFolder, resourceName) == 0,
+                local == null ? "accepted without opt-in" : "type=" + NameOf(local) + " namesAllowVariable=" + Contains(local.Message, allowVariable));
+        }
+
+        // 3-4) LOGKIT_ALLOW_LOCALHOST=1 이면 통과하고 설정 파일을 남긴다.
+        ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
+        Environment.SetEnvironmentVariable(urlVariable, localUrls[0]);
+        Environment.SetEnvironmentVariable(keyVariable, _probeKey);
+        Environment.SetEnvironmentVariable(allowVariable, "1");
+        Exception allowed = InvokeHook(preprocess, step, buildReport);
+        Record("buildStep.localhostAcceptedWithOptIn", allowed == null && File.Exists(configPath),
+            allowed == null ? "file=" + File.Exists(configPath) : Describe(allowed));
+
+        Exception afterLocal = InvokeHook(postprocess, step, buildReport);
+        Record("buildStep.postprocessClearsLocalOptInFile", afterLocal == null && CountResidue(assetsFolder, resourceName) == 0,
+            afterLocal == null ? "residue=" + CountResidue(assetsFolder, resourceName) : Describe(afterLocal));
+
+        // 3-5) 로컬이 아닌 주소: 직렬화된 serverUrl·uploadKey 정확성 + Resources 로드 + 후처리 회수.
+        string remoteUrl = "http://" + NonLocalHost + ":5000/api/logs";
+        ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
+        Environment.SetEnvironmentVariable(urlVariable, remoteUrl);
+        Environment.SetEnvironmentVariable(keyVariable, _probeKey);
+        Exception remote = InvokeHook(preprocess, step, buildReport);
+
+        string serialized = File.Exists(configPath) ? File.ReadAllText(configPath) : string.Empty;
+        object loaded = null;
+        try
+        {
+            loaded = string.IsNullOrEmpty(serialized) ? null : JsonUtility.FromJson(serialized, configType);
+        }
+        catch (Exception exception)
+        {
+            Record("buildStep.serializedJsonParses", false, Describe(exception));
+        }
+
+        string serializedUrl = ReadStringField(loaded, "serverUrl");
+        string serializedKey = ReadStringField(loaded, "uploadKey");
+        Record("buildStep.serializesUrlAndKey",
+            remote == null && serializedUrl == remoteUrl && serializedKey == _probeKey,
+            "urlMatches=" + (serializedUrl == remoteUrl) + " keyMatches=" + (serializedKey == _probeKey)
+            + " bytes=" + serialized.Length.ToString(CultureInfo.InvariantCulture));
+
+        Record("buildStep.fromResourcesLoadMatches", LoadFromResourcesMatches(configType, remoteUrl),
+            "LogKitBuildConfig.Load() 가 Resources에서 같은 값을 읽는지 확인하지 못했다");
+
+        Exception remotePost = InvokeHook(postprocess, step, buildReport);
+        Record("buildStep.postprocessRemovesFileAndMeta", remotePost == null && CountResidue(assetsFolder, resourceName) == 0,
+            "residue=" + CountResidue(assetsFolder, resourceName));
+
+        Exception firstClean = InvokeHook(postprocess, step, buildReport);
+        Exception secondClean = InvokeHook(postprocess, step, buildReport);
+        Record("buildStep.postprocessIsIdempotent", firstClean == null && secondClean == null
+            && CountResidue(assetsFolder, resourceName) == 0,
+            "residue=" + CountResidue(assetsFolder, resourceName));
+
+        // 3-6) 실패 경로: 프로브가 던진 뒤에도 비밀 파일이 남는다(OnPostprocessBuild 생략).
+        // 그 잔류가 다음 OnPreprocessBuild 진입 즉시 회수되는지까지 한 번에 본다.
+        if (probe != null)
+        {
+            MethodInfo probePreprocess = probeType.GetMethod("OnPreprocessBuild");
+            if (probePreprocess == null)
+            {
+                Record("buildStep.probeHookAvailable", false, "BuildFailureProbe.OnPreprocessBuild 를 찾지 못했다");
+            }
+            else
+            {
+                int stepOrder = ParseInt(ReadProperty(step, stepType, "callbackOrder"));
+                int probeOrder = ParseInt(ReadProperty(probe, probeType, "callbackOrder"));
+                Record("buildStep.probeRunsAfterBuildStep", probeOrder > stepOrder,
+                    "stepOrder=" + stepOrder.ToString(CultureInfo.InvariantCulture)
+                    + " probeOrder=" + probeOrder.ToString(CultureInfo.InvariantCulture));
+
+                ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
+                Environment.SetEnvironmentVariable(FailProbeVariable, "1");
+
+                // 비밀 파일이 없는 상태에서 프로브를 만나면 조용히 넘어가면 안 된다.
+                Exception probeWithoutSecret = InvokeHook(probePreprocess, probe, buildReport);
+                Record("buildStep.probeFailsWithoutPlantedSecret",
+                    probeWithoutSecret != null && NameOf(probeWithoutSecret) == "BuildFailedException",
+                    "residue=" + CountResidue(assetsFolder, resourceName)
+                    + " type=" + NameOf(probeWithoutSecret));
+
+                Exception seeded = SeedRemoteBuild(step, preprocess, buildReport, urlVariable, keyVariable, remoteUrl);
+                Exception probeFailure = seeded ?? InvokeHook(probePreprocess, probe, buildReport);
+                Record("buildStep.probeFailureThrowsBuildFailed",
+                    seeded == null && probeFailure != null && NameOf(probeFailure) == "BuildFailedException"
+                    && !Contains(probeFailure.Message, _probeKey),
+                    seeded != null ? "seed failed: " + Describe(seeded) : "type=" + NameOf(probeFailure));
+
+                Record("buildStep.probeFailureLeavesPendingSecret", CountResidue(assetsFolder, resourceName) > 0,
+                    "residue=" + CountResidue(assetsFolder, resourceName));
+
+                ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
+                Environment.SetEnvironmentVariable(optionalVariable, "1");
+                Exception recover = InvokeHook(preprocess, step, buildReport);
+                Record("buildStep.nextPreprocessRetracesPendingSecret", recover == null && CountResidue(assetsFolder, resourceName) == 0,
+                    recover == null ? "residue=" + CountResidue(assetsFolder, resourceName) : Describe(recover));
+
+                Environment.SetEnvironmentVariable(FailProbeVariable, null);
+            }
+        }
+
+        ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
+        Environment.SetEnvironmentVariable(FailProbeVariable, null);
+
+        // 3-7) 예외 메시지와 Unity 로그 어디에도 더미 키가 나오지 않는지 마지막으로 확인한다.
+        int leakInMessages = 0;
+        foreach (CheckResult check in Checks)
+        {
+            if (Contains(check.detail, _probeKey))
+            {
+                leakInMessages++;
+            }
+        }
+
+        Record("buildStep.checkDetailsNeverCarryTheKey", leakInMessages == 0, "details carrying the key=" + leakInMessages.ToString(CultureInfo.InvariantCulture));
+
+        InvokeHook(postprocess, step, buildReport);
+        Record("buildStep.finishedWithNoResidue", CountResidue(assetsFolder, resourceName) == 0,
+            "residue=" + CountResidue(assetsFolder, resourceName));
+    }
+
+    private static Exception SeedRemoteBuild(object step, MethodInfo preprocess, object buildReport, string urlVariable, string keyVariable, string url)
+    {
+        ClearBuildEnvironment(null, urlVariable, keyVariable, null);
+        Environment.SetEnvironmentVariable(urlVariable, url);
+        Environment.SetEnvironmentVariable(keyVariable, _probeKey);
+        return InvokeHook(preprocess, step, buildReport);
+    }
+
+    private static void ClearBuildEnvironment(string optionalVariable, string urlVariable, string keyVariable, string allowVariable)
+    {
+        string[] names = { optionalVariable, urlVariable, keyVariable, allowVariable };
+        foreach (string name in names)
+        {
+            if (!string.IsNullOrEmpty(name))
+            {
+                Environment.SetEnvironmentVariable(name, null);
+            }
+        }
+    }
+
+    /// <summary>에디터에서 Resources.Load로 설정을 읽을 수 있는지 확인한다. 배치모드에서도 Resources 폴더 직렬화가 동작해야 한다.</summary>
+    private static bool LoadFromResourcesMatches(Type configType, string expectedUrl)
+    {
+        MethodInfo load = configType.GetMethod("Load", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        if (load == null)
+        {
+            return false;
+        }
+
+        AssetDatabase.Refresh();
+        object loaded = load.Invoke(null, null);
+        return loaded != null && ReadStringField(loaded, "serverUrl") == expectedUrl;
+    }
+
+    // ------------------------------------------------------------------------------------------------
+    // 공통 헬퍼
+    // ------------------------------------------------------------------------------------------------
+
+    private static void OnUnityLogMessage(string condition, string stackTrace, LogType type)
+    {
+        _capturedMessages++;
+        if (Contains(condition, _probeKey) || Contains(stackTrace, _probeKey))
+        {
+            _capturedLeaks++;
+        }
+    }
+
+    private static void Record(string name, bool passed, string detail)
+    {
+        Checks.Add(new CheckResult { name = name, passed = passed, detail = Sanitize(detail ?? string.Empty) });
+    }
+
+    private static void WriteReport(string path, ContractReport report)
+    {
+        string json = JsonUtility.ToJson(report, true);
+        // 리포트는 잘라 내지 않는다(잘린 JSON은 파서부터 깨진다). 더미 키만 지운다.
+        json = Redact(json);
+        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? Application.dataPath);
+        File.WriteAllText(path, json, new UTF8Encoding(false));
+    }
+
+    /// <summary>문자열에서 더미 키를 지우고 길이만 남긴다. 리포트·설명이 새어 나오는 통로가 되지 않게 한다.</summary>
+    private static string Redact(string text)
+    {
+        return text.Replace(_probeKey, "[probe-key:" + _probeKey.Length.ToString(CultureInfo.InvariantCulture) + " chars]");
+    }
+
+    /// <summary>설명 문자열에서 더미 키를 지우고 길이도 묶는다. 항목 설명용이며 JSON 본문에는 쓰지 않는다.</summary>
+    private static string Sanitize(string text)
+    {
+        string result = Redact(text);
+        return result.Length <= DetailLimit ? result : result.Substring(0, DetailLimit) + "...";
+    }
+
+    private static string Describe(Exception exception)
+    {
+        if (exception == null)
+        {
+            return "none";
+        }
+
+        return NameOf(exception) + ": " + Sanitize(exception.Message ?? string.Empty);
+    }
+
+    private static string NameOf(Exception exception)
+    {
+        return exception == null ? string.Empty : exception.GetType().Name;
+    }
+
+    private static string Shorten(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return string.Empty;
+        }
+
+        return text.Length <= 24 ? text : text.Substring(0, 24) + "...";
+    }
+
+    private static Exception InvokeHook(MethodInfo hook, object target, object reportArgument)
+    {
+        try
+        {
+            hook.Invoke(target, new[] { reportArgument });
+            return null;
+        }
+        catch (TargetInvocationException wrapped) when (wrapped.InnerException != null)
+        {
+            return wrapped.InnerException;
+        }
+        catch (Exception exception)
+        {
+            return exception;
+        }
+    }
+
+    private static Type FindType(string fullName)
+    {
+        foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            Type found = assembly.GetType(fullName, false);
+            if (found != null)
+            {
+                return found;
+            }
+        }
+
+        return Type.GetType(fullName, false);
+    }
+
+    private static string ConstString(Type type, string fieldName)
+    {
+        FieldInfo field = type.GetField(fieldName, BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        return field == null ? null : field.GetValue(null) as string;
+    }
+
+    private static object ReadField(Type type, object target, string fieldName)
+    {
+        FieldInfo field = type.GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        if (field == null)
+        {
+            throw new MissingFieldException(type.FullName, fieldName);
+        }
+
+        return field.GetValue(target);
+    }
+
+    private static string ReadStringField(object target, string fieldName)
+    {
+        if (target == null)
+        {
+            return null;
+        }
+
+        object value = ReadField(target.GetType(), target, fieldName);
+        return value as string;
+    }
+
+    private static string ReadProperty(object target, Type type, string propertyName)
+    {
+        PropertyInfo property = type.GetProperty(propertyName, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        if (property == null)
+        {
+            return "<missing>";
+        }
+
+        return Convert.ToString(property.GetValue(target, null), CultureInfo.InvariantCulture);
+    }
+
+    private static int ParseInt(string text)
+    {
+        int value;
+        return int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out value) ? value : int.MinValue;
+    }
+
+    private static int CountResidue(string assetsFolder, string resourceName)
+    {
+        if (!Directory.Exists(assetsFolder))
+        {
+            return 0;
+        }
+
+        int total = Directory.GetFiles(assetsFolder, resourceName + ".json", SearchOption.AllDirectories).Length;
+        total += Directory.GetFiles(assetsFolder, resourceName + ".json.meta", SearchOption.AllDirectories).Length;
+        return total;
+    }
+
+    private static string SeedConfigJson(string url)
+    {
+        return "{\"serverUrl\":\"" + url + "\",\"uploadKey\":\"" + _probeKey + "\"}";
+    }
+
+    private static string HostOf(string url)
+    {
+        return Uri.TryCreate(url, UriKind.Absolute, out Uri parsed) ? parsed.Host : url;
+    }
+
+    private static bool Contains(string text, string value)
+    {
+        return !string.IsNullOrEmpty(value) && text != null && text.IndexOf(value, StringComparison.Ordinal) >= 0;
+    }
+
+    private static bool Nearly(double actual, double expected)
+    {
+        return Math.Abs(actual - expected) <= 1e-9;
+    }
+
+    private static bool Nearly(float actual, float expected)
+    {
+        return Math.Abs(actual - expected) <= 1e-5f;
+    }
+}
