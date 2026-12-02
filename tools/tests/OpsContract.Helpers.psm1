@@ -49,13 +49,23 @@ function Get-TreeSnapshot {
 
     $fullRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\')
     $lines = New-Object System.Collections.Generic.List[string]
-    foreach ($item in @(Get-ChildItem -LiteralPath $fullRoot -Recurse -Force -ErrorAction SilentlyContinue | Sort-Object FullName)) {
-        if ($item.PSIsContainer) {
-            $lines.Add('D|' + $item.FullName.Substring($fullRoot.Length))
-        } else {
-            $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
-            $lines.Add('F|' + $item.FullName.Substring($fullRoot.Length) + '|' + $hash + '|' + [string]$item.Length)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($item in @(Get-ChildItem -LiteralPath $fullRoot -Recurse -Force -ErrorAction SilentlyContinue | Sort-Object FullName)) {
+            if ($item.PSIsContainer) {
+                $lines.Add('D|' + $item.FullName.Substring($fullRoot.Length))
+            } else {
+                $stream = [System.IO.File]::OpenRead($item.FullName)
+                try {
+                    $hash = ([System.BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '')
+                } finally {
+                    $stream.Dispose()
+                }
+                $lines.Add('F|' + $item.FullName.Substring($fullRoot.Length) + '|' + $hash + '|' + [string]$item.Length)
+            }
         }
+    } finally {
+        $sha.Dispose()
     }
     return ($lines -join "`n")
 }
