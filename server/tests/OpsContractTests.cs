@@ -38,11 +38,17 @@ public sealed class OpsContractTests
         string scriptPath = Path.Combine(repositoryRoot, PesterScriptPath.Replace('/', Path.DirectorySeparatorChar));
         Assert.True(File.Exists(scriptPath), "Pester 스크립트가 없다: " + scriptPath);
 
+        string helpersPath = Path.Combine(repositoryRoot, "tools", "tests", "OpsContract.Helpers.psm1");
+        Assert.True(File.Exists(helpersPath), "Pester 보조 모듈이 없다: " + helpersPath);
+
         string command =
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +
             "$ProgressPreference = 'SilentlyContinue'; " +
             "$ErrorActionPreference = 'Stop'; " +
-            "$r = Invoke-Pester -Script '" + scriptPath.Replace("'", "''") + "' -PassThru; " +
+            "Import-Module '" + helpersPath.Replace("'", "''") + "' -Force -Global; " +
+            "Import-Module Pester; " +
+            "$pesterMajor = (Get-Module Pester | Sort-Object Version -Descending | Select-Object -First 1).Version.Major; " +
+            "$r = if ($pesterMajor -ge 5) { Invoke-Pester -Path '" + scriptPath.Replace("'", "''") + "' -PassThru } else { Invoke-Pester -Script '" + scriptPath.Replace("'", "''") + "' -PassThru }; " +
             "'" + PassedMarker + "' + $r.PassedCount; " +
             "'" + FailedMarker + "' + $r.FailedCount";
 
