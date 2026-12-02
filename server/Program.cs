@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.RateLimiting;
 
 namespace LogServer;
 
@@ -14,11 +16,12 @@ public static class Program
         PropertyNameCaseInsensitive = true,
     };
 
-    private static readonly Regex _monthPattern = new(@"^\d{4}-\d{2}$", RegexOptions.Compiled);
+    private static readonly Regex _monthPattern = new(@"\A[0-9]{4}-[0-9]{2}\z", RegexOptions.Compiled);
+    private const string UploadPolicy = "upload";
 
     /// <summary>
     /// 수신 서버를 기동한다. 설정과 서비스를 등록하고 업로드·조회·삭제·내보내기 엔드포인트를 연결한 뒤 요청을 처리한다.
-    /// args를 받아들이며, data 디렉터리를 만들고 만료된 raw 파일을 삭제한 후 현재 스레드에서 계속 대기한다.
+    /// data 디렉터리를 준비하고 요청 처리기와 주기 정리 서비스를 시작한다.
     /// </summary>
     public static void Main(string[] args)
     {
@@ -26,13 +29,30 @@ public static class Program
 
         ServerOptions options = builder.Configuration.Get<ServerOptions>() ?? new ServerOptions();
         builder.Services.AddSingleton(options);
+        builder.Services.AddSingleton(options.ToApiKeys());
         builder.Services.AddSingleton<StorageOptions>(options);
         builder.Services.AddSingleton<CsvSessionStore>();
         builder.Services.AddSingleton<SessionSummary>();
         builder.Services.AddSingleton<SessionTrash>();
         builder.Services.AddSingleton<UploadInbox>();
         builder.Services.AddHostedService<InboxProcessor>();
+        builder.Services.AddHostedService<RetentionCleanupService>();
         builder.Services.AddSingleton<SessionEntryCache>();
+        if (options.UploadRateLimitPerMinute > 0)
+        {
+            builder.Services.AddRateLimiter(limiter =>
+            {
+                limiter.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+                limiter.AddPolicy(UploadPolicy, context => RateLimitPartition.GetFixedWindowLimiter(
+                    (context.Connection.RemoteIpAddress, context.Request.Headers["X-Api-Key"].FirstOrDefault()),
+                    _ => new FixedWindowRateLimiterOptions
+                    {
+                        PermitLimit = options.UploadRateLimitPerMinute,
+                        Window = TimeSpan.FromMinutes(1),
+                        QueueLimit = 0,
+                    }));
+            });
+        }
         // 세션 CSV 내려받기를 압축해 원격 브라우저와 분석 서버의 전송 시간을 줄인다
         builder.Services.AddResponseCompression(compression =>
         {
@@ -51,11 +71,27 @@ public static class Program
 
         WebApplication app = builder.Build();
 
+        app.Use(async (context, next) =>
+        {
+            context.Response.OnStarting(() =>
+            {
+                IHeaderDictionary headers = context.Response.Headers;
+                headers["X-Content-Type-Options"] = "nosniff";
+                headers["X-Frame-Options"] = "DENY";
+                headers["Referrer-Policy"] = "no-referrer";
+                return Task.CompletedTask;
+            });
+            await next(context);
+        });
         app.UseResponseCompression();
-        app.UseMiddleware<ApiKeyAuth>(options.ToApiKeys());
+        app.UseMiddleware<ApiKeyAuth>();
+        if (options.UploadRateLimitPerMinute > 0)
+            app.UseRateLimiter();
         app.MapGet("/", () => Results.Redirect("/dashboard"));
         app.MapGet("/dashboard", HandleDashboard);
-        app.MapPost("/api/logs", HandleUploadAsync);
+        RouteHandlerBuilder upload = app.MapPost("/api/logs", HandleUploadAsync);
+        if (options.UploadRateLimitPerMinute > 0)
+            upload.RequireRateLimiting(UploadPolicy);
         app.MapGet("/health", HandleHealth);
         app.MapGet("/api/months", HandleMonths);
         app.MapGet("/api/projects", HandleProjects);
@@ -70,42 +106,19 @@ public static class Program
         app.MapPost("/api/trash/{sessionId}/restore", HandleRestoreTrash);
         app.MapDelete("/api/trash/{sessionId}", (string sessionId, SessionTrash trash) =>
             !CsvSessionStore.IsValidSessionId(sessionId) ? Results.BadRequest(new { error = "invalid sessionId" })
-            : trash.Purge(sessionId) ? Results.Json(new { sessionId, purged = true }, _jsonOptions) : Results.NotFound());
-        app.MapDelete("/api/trash", (SessionTrash trash) => Results.Json(new { purged = trash.PurgeAll() }, _jsonOptions));
+            : trash.WithLock(() => trash.Purge(sessionId)) ? Results.Json(new { sessionId, purged = true }, _jsonOptions) : Results.NotFound());
+        app.MapDelete("/api/trash", (SessionTrash trash) => Results.Json(new { purged = trash.WithLock(trash.PurgeAll) }, _jsonOptions));
         app.MapGet("/api/summary/{month}.csv", HandleSummary);
         ExportEndpoints.Map(app);
 
         PrepareStorage(options, app.Services.GetRequiredService<CsvSessionStore>(), app.Logger);
 
-        // 휴지통 자동 비우기: 기동 직후와 매시간, 보관 일수가 지난 항목을 영구 삭제한다
-        app.Lifetime.ApplicationStarted.Register(() => Task.Run(async () =>
-        {
-            SessionTrash trash = app.Services.GetRequiredService<SessionTrash>();
-            using PeriodicTimer timer = new(TimeSpan.FromHours(1));
-            do
-            {
-                try
-                {
-                    int purged = trash.PurgeExpired();
-                    if (purged > 0)
-                    {
-                        app.Logger.LogInformation("휴지통 자동 삭제 {Count}건 (보관 {Days}일)", purged, options.TrashRetentionDays);
-                    }
-                }
-                catch (Exception e)
-                {
-                    app.Logger.LogWarning(e, "휴지통 자동 삭제 실패");
-                }
-            }
-            while (await timer.WaitForNextTickAsync(app.Lifetime.ApplicationStopping));
-        }));
         app.Run();
     }
 
     /// <summary>
-    /// POST /api/logs 처리기. 본문 크기만 검사하고 수신함에 그대로 저장한 뒤 바로 202를 반환한다.
+    /// POST /api/logs 처리기. 본문 크기와 수신함 여유 용량을 확인하고 저장한 뒤 202를 반환한다.
     /// gzip 해제·역직렬화·파트 저장·요약 재계산은 InboxProcessor가 나중에 몰아서 하므로,
-    /// 여러 세션이 동시에 자주 보내도 요청 처리는 디스크 쓰기 한 번으로 끝난다.
     /// </summary>
     private static async Task<IResult> HandleUploadAsync(
         HttpContext context,
@@ -125,7 +138,8 @@ public static class Program
 
         bool bodyIsGzip = string.Equals(context.Request.Headers.ContentEncoding.ToString(), "gzip", StringComparison.OrdinalIgnoreCase);
         string project = context.Items[ApiKeyAuth.ProjectItem] as string ?? string.Empty;
-        await inbox.SaveAsync(body, bodyIsGzip, project, context.RequestAborted);
+        if (!await inbox.TrySaveAsync(body, bodyIsGzip, project, context.RequestAborted))
+            return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
         return Results.Json(new { queued = true }, _jsonOptions, statusCode: StatusCodes.Status202Accepted);
     }
 
@@ -142,8 +156,9 @@ public static class Program
     /// GET /dashboard 처리기. 브라우저 로그 열람 대시보드 HTML을 돌려준다.
     /// 입력값은 없으며 200 상태와 text/html 본문을 반환한다.
     /// </summary>
-    private static IResult HandleDashboard()
+    private static IResult HandleDashboard(HttpContext context)
     {
+        context.Response.Headers["Content-Security-Policy"] = "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
         return Results.Content(DashboardPage.Html, "text/html; charset=utf-8");
     }
 
@@ -160,7 +175,7 @@ public static class Program
     /// GET /api/projects 처리기. 요약에 있는 프로젝트 이름과 세션 수를 돌려준다.
     /// 200과 프로젝트 목록 JSON을 반환한다. 프로젝트 열람 키면 그 프로젝트 하나만(세션이 없어도) 돌려주고 scope에 이름을 담는다.
     /// </summary>
-    private static IResult HandleProjects(HttpContext context, SessionSummary summary)
+    private static IResult HandleProjects(HttpContext context, SessionSummary summary, ApiKeys keys, ServerOptions options)
     {
         List<ProjectInfo> projects = summary.ListProjects();
         string? scope = ApiKeyAuth.ReadScopeOf(context);
@@ -173,7 +188,8 @@ public static class Program
             }
         }
 
-        return Results.Json(new { projects, scope }, _jsonOptions);
+        bool canMutate = keys.IsAllowed(context.Request.Headers["X-Api-Key"].FirstOrDefault(), ApiRole.Admin);
+        return Results.Json(new { projects, scope, canMutate, trashRetentionDays = options.TrashRetentionDays }, _jsonOptions);
     }
 
     /// <summary>
@@ -182,7 +198,7 @@ public static class Program
     private static IResult HandleTrashList(HttpContext context, ServerOptions options, SessionTrash trash)
     {
         string? scope = ApiKeyAuth.ReadScopeOf(context);
-        List<TrashItem> items = trash.List();
+        List<TrashItem> items = trash.WithLock(trash.List);
         if (scope is not null)
         {
             items = items.Where(item => item.Row?.Project == scope).ToList();
@@ -385,7 +401,7 @@ public static class Program
             return Results.BadRequest(new { error = "invalid sessionId" });
         }
 
-        if (!trash.MoveToTrash(sessionId))
+        if (!trash.WithLock(() => trash.MoveToTrash(sessionId)))
         {
             return Results.NotFound();
         }
@@ -405,7 +421,7 @@ public static class Program
             return Results.BadRequest(new { error = "invalid sessionId" });
         }
 
-        return trash.Restore(sessionId) switch
+        return trash.WithLock(() => trash.Restore(sessionId)) switch
         {
             TrashRestoreResult.Restored => Results.Json(new { sessionId, restored = true }, _jsonOptions),
             TrashRestoreResult.Conflict => Results.Conflict(new { error = "같은 세션 파일이 이미 있어 복원하지 않았습니다" }),
@@ -417,23 +433,15 @@ public static class Program
     /// DELETE /api/months/{month} 처리기. 월의 모든 세션을 휴지통으로 옮기고 월 요약 파일을 지운다.
     /// month(yyyy-MM)를 입력으로 사용하며 지운 것이 없으면 404, 있으면 200과 결과 JSON을 반환한다.
     /// </summary>
-    private static IResult HandleDeleteMonth(string month, SessionTrash trash, SessionSummary summary)
+    private static IResult HandleDeleteMonth(string month, SessionTrash trash, SessionSummary summary, CsvSessionStore store)
     {
         if (string.IsNullOrEmpty(month) || !_monthPattern.IsMatch(month))
         {
             return Results.BadRequest(new { error = "month must be yyyy-MM" });
         }
 
-        int deletedSessions = 0;
-        foreach (SessionRow row in summary.GetMonthSessions(month))
-        {
-            if (trash.MoveToTrash(row.SessionId))
-            {
-                deletedSessions++;
-            }
-        }
-
-        bool deletedSummaryFile = summary.DeleteMonth(month);
+        (int deletedSessions, bool deletedSummaryFile) = trash.WithLock(() =>
+            MonthSummaryRemoval.Remove(summary, month, row => ArchiveMonthRow(row, trash, store)));
         if (deletedSessions == 0 && !deletedSummaryFile)
         {
             return Results.NotFound();
@@ -446,6 +454,42 @@ public static class Program
             DeletedSessions = deletedSessions,
             DeletedSummaryFile = deletedSummaryFile,
         }, _jsonOptions);
+    }
+
+    private static void ArchiveMonthRow(SessionRow row, SessionTrash trash, CsvSessionStore store)
+    {
+        string id = row.SessionId;
+        if (!CsvSessionStore.IsValidSessionId(id))
+            throw new InvalidDataException("월 요약의 세션 ID가 잘못되었습니다.");
+
+        string directory = Path.Combine(trash.TrashDirectory, id);
+        string itemPath = Path.Combine(directory, "trash.json");
+        // 중단 후 재시도하면 이미 옮긴 파일을 유지하고 남은 파일부터 계속 옮긴다.
+        string pendingPath = Path.Combine(directory, ".moving");
+        bool resuming = File.Exists(pendingPath);
+        if (!resuming)
+        {
+            if (File.Exists(itemPath) && !store.HasSessionFiles(id))
+            {
+                // 파일 이동은 끝났지만 요약 삭제가 중단됐거나 요약 행만 다시 만들어진 세션이다.
+                TrashItem existing = JsonSerializer.Deserialize<TrashItem>(StorageFile.ReadText(itemPath), _jsonOptions)
+                    ?? throw new InvalidDataException("휴지통 항목을 읽을 수 없습니다.");
+                existing.Row = row;
+                StorageFile.WriteAtomicBytes(itemPath, JsonSerializer.SerializeToUtf8Bytes(existing, _jsonOptions));
+                return;
+            }
+            trash.Purge(id);
+            Directory.CreateDirectory(directory);
+            using (File.Create(pendingPath)) { }
+        }
+
+        TrashItem item = new() { SessionId = id, DeletedUtc = DateTime.UtcNow, Row = row };
+        StorageFile.WriteAtomicBytes(itemPath, JsonSerializer.SerializeToUtf8Bytes(item, _jsonOptions));
+        item.Files = store.MoveSessionFiles(id, directory);
+        if (resuming)
+            item.Files = Directory.EnumerateDirectories(directory).Sum(dir => Directory.EnumerateFiles(dir).Count());
+        StorageFile.WriteAtomicBytes(itemPath, JsonSerializer.SerializeToUtf8Bytes(item, _jsonOptions));
+        File.Delete(pendingPath);
     }
 
     /// <summary>
@@ -582,13 +626,12 @@ public static class Program
     }
 
     /// <summary>
-    /// 기동 시 data 디렉터리를 준비하고 KeepRawJsonl이 켜져 있으면 RawRetentionDays를 넘긴 raw 파일을 지운다.
+    /// 기동 시 data 디렉터리를 준비하고 인증 설정을 확인한다.
     /// options와 sessionStore를 사용하며 파일 시스템 상태를 변경하고 결과를 로그로 남긴다.
     /// </summary>
     private static void PrepareStorage(ServerOptions options, CsvSessionStore sessionStore, ILogger logger)
     {
         sessionStore.EnsureDirectories();
-        int deleted = sessionStore.DeleteExpiredRawFiles();
 
         if (string.IsNullOrEmpty(options.ApiKey))
         {
@@ -605,10 +648,56 @@ public static class Program
         }
 
         logger.LogInformation(
-            "LogServer 준비 완료 dataPath={DataPath} maxBodyBytes={MaxBodyBytes} keepRaw={KeepRawJsonl} expiredRawDeleted={ExpiredRawDeleted}",
+            "LogServer 준비 완료 dataPath={DataPath} maxBodyBytes={MaxBodyBytes} keepRaw={KeepRawJsonl}",
             options.DataPath,
             options.MaxBodyBytes,
-            options.KeepRawJsonl,
-            deleted);
+            options.KeepRawJsonl);
+    }
+}
+
+internal sealed class RetentionCleanupService(SessionTrash trash, CsvSessionStore store, UploadInbox inbox,
+    ILogger<RetentionCleanupService> logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await Task.Yield();
+        TimeSpan interval = TimeSpan.FromHours(1);
+        using PeriodicTimer timer = new(interval);
+        try
+        {
+            do
+            {
+                stoppingToken.ThrowIfCancellationRequested();
+                Cleanup("휴지통", () => trash.WithLock(trash.PurgeExpired));
+                Cleanup("raw", store.DeleteExpiredRawFiles);
+                Cleanup("수신함 임시 파일", () => inbox.DeleteStaleTempFiles(interval));
+            }
+            while (await timer.WaitForNextTickAsync(stoppingToken));
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+    }
+
+    private void Cleanup(string name, Func<int> deleteExpired)
+    {
+        try
+        {
+            int count = deleteExpired();
+            if (count > 0)
+                logger.LogInformation("{Name} 자동 삭제 {Count}건", name, count);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "{Name} 자동 삭제 실패", name);
+        }
+    }
+}
+
+internal static class TrashAccess
+{
+    // 월 삭제와 개별 휴지통 요청, 자동 정리가 같은 항목을 동시에 변경하지 않게 한다.
+    internal static T WithLock<T>(this SessionTrash trash, Func<T> operation)
+    {
+        lock (trash)
+            return operation();
     }
 }

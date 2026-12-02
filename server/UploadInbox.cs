@@ -15,6 +15,8 @@ public sealed class UploadInbox
 
     private readonly ServerOptions _options;
     private readonly SemaphoreSlim _arrived = new(0);
+    private readonly object _capacityGate = new();
+    private long _reservedBytes;
     private long _sequence;
 
     public UploadInbox(ServerOptions options)
@@ -35,12 +37,25 @@ public sealed class UploadInbox
     /// </summary>
     public async Task SaveAsync(byte[] body, bool isGzip, string project, CancellationToken cancellationToken)
     {
+        if (!await TrySaveAsync(body, isGzip, project, cancellationToken))
+            throw new IOException("수신함 용량 상한을 초과했습니다.");
+    }
+
+    internal async Task<bool> TrySaveAsync(byte[] body, bool isGzip, string project, CancellationToken cancellationToken)
+    {
         Directory.CreateDirectory(InboxDirectory);
         long sequence = Interlocked.Increment(ref _sequence);
         string label = string.IsNullOrEmpty(project) ? string.Empty : PROJECT_SEPARATOR + project;
         string name = $"{DateTime.UtcNow.Ticks:D19}_{sequence:D10}{label}" + (isGzip ? GZIP_EXTENSION : JSON_EXTENSION);
         string path = Path.Combine(InboxDirectory, name);
         string tempPath = Path.Combine(InboxDirectory, $".{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
+        lock (_capacityGate)
+        {
+            if (_options.MaxInboxBytes > 0 && _options.MaxInboxBytes - GetTotalBytes() - _reservedBytes < body.LongLength)
+                return false;
+            _reservedBytes += body.LongLength;
+        }
+
         bool ownsTemp = false;
         try
         {
@@ -49,8 +64,18 @@ public sealed class UploadInbox
                 ownsTemp = true;
                 await stream.WriteAsync(body.AsMemory(), cancellationToken);
             }
-            File.Move(tempPath, path);
-            ownsTemp = false;
+            lock (_capacityGate)
+            {
+                File.Move(tempPath, path);
+                _reservedBytes -= body.LongLength;
+                ownsTemp = false;
+            }
+        }
+        catch
+        {
+            lock (_capacityGate)
+                _reservedBytes -= body.LongLength;
+            throw;
         }
         finally
         {
@@ -58,6 +83,7 @@ public sealed class UploadInbox
                 File.Delete(tempPath);
         }
         _arrived.Release();
+        return true;
     }
 
     /// <summary>
@@ -81,11 +107,56 @@ public sealed class UploadInbox
     /// <summary>수신함에 남은 처리 대기 파일 수.</summary>
     public int CountPending() => PendingFiles().Count();
 
+    /// <summary>처리 대기 중인 JSON 및 gzip 파일의 총 바이트 수.</summary>
+    public long GetTotalBytes()
+    {
+        if (!Directory.Exists(InboxDirectory))
+            return 0;
+        long total = 0;
+        foreach (FileInfo file in new DirectoryInfo(InboxDirectory).EnumerateFiles())
+        {
+            if (!IsPendingFile(file.Name))
+                continue;
+            try { total += file.Length; }
+            catch (FileNotFoundException) { } // 처리기가 이미 삭제하거나 격리했다.
+        }
+        return total;
+    }
+
+    /// <summary>최종 수정 시각부터 maxAge 이상 지난 수신함 임시 파일을 지운다.</summary>
+    public int DeleteStaleTempFiles(TimeSpan maxAge)
+    {
+        if (!Directory.Exists(InboxDirectory))
+            return 0;
+
+        DateTime cutoff = DateTime.UtcNow - maxAge;
+        int deleted = 0;
+        foreach (FileInfo file in new DirectoryInfo(InboxDirectory).EnumerateFiles("*.tmp"))
+        {
+            if (file.LastWriteTimeUtc <= cutoff)
+            {
+                try
+                {
+                    file.Delete();
+                    deleted++;
+                }
+                catch (IOException ex)
+                {
+                    Console.WriteLine($"수신함 임시 파일 삭제 실패: {file.Name} ({ex.Message})");
+                }
+            }
+        }
+        return deleted;
+    }
+
     private IEnumerable<string> PendingFiles() =>
         Directory.Exists(InboxDirectory)
             ? Directory.EnumerateFiles(InboxDirectory, "*", SearchOption.TopDirectoryOnly)
-                .Where(path => path.EndsWith(JSON_EXTENSION, StringComparison.Ordinal) || IsGzipFile(path))
+                .Where(IsPendingFile)
             : Enumerable.Empty<string>();
+
+    private static bool IsPendingFile(string path) =>
+        path.EndsWith(JSON_EXTENSION, StringComparison.Ordinal) || IsGzipFile(path);
 
     /// <summary>
     /// 수신함 파일 이름에서 프로젝트 라벨을 꺼낸다. 라벨이 없는 예전 파일이면 빈 문자열이다.

@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Http;
+using System.Text.RegularExpressions;
 
 namespace LogServer;
 
@@ -17,6 +18,9 @@ public sealed class ApiKeyAuth
 
     private readonly RequestDelegate _next;
     private readonly ApiKeys _keys;
+    private static readonly Regex _downloadPath = new(
+        @"\A/api/(?:sessions/[^/]+/(?:csv|raw)|summary/[^/]+\.csv|export/sessions/[^/]+/(?:csv|meta|metrics))/?\z",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
     /// <summary>
     /// 다음 미들웨어와 역할별 키를 받아 인증 미들웨어를 만든다.
@@ -39,12 +43,13 @@ public sealed class ApiKeyAuth
         if (context.Request.Path.StartsWithSegments("/api", StringComparison.OrdinalIgnoreCase))
         {
             string? provided = context.Request.Headers["X-Api-Key"].FirstOrDefault();
-            if (string.IsNullOrEmpty(provided))
+            ApiRole role = RoleFor(context.Request);
+            if (string.IsNullOrEmpty(provided) && role == ApiRole.Read
+                && _downloadPath.IsMatch(context.Request.Path.Value!))
             {
                 provided = context.Request.Query["key"].FirstOrDefault();
             }
 
-            ApiRole role = RoleFor(context.Request);
             if (!_keys.IsAllowed(provided, role))
             {
                 context.Response.StatusCode = _keys.IsKnown(provided)

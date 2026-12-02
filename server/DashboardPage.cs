@@ -47,7 +47,8 @@ main { max-width: 1400px; margin: 0 auto; padding: 14px 16px; display: flex; fle
 .muted { color: var(--muted); }
 .stats { display: flex; gap: 14px; flex-wrap: wrap; color: var(--muted); font-size: 12px; margin-bottom: 8px; }
 .stats b { color: var(--text); font-weight: 600; }
-.stats .w { color: var(--warn); } .stats .e { color: var(--err); } .stats .x { color: var(--exc); }
+.w { color: var(--warn); } .e { color: var(--err); } .x { color: var(--exc); }
+td.w, td.e, td.x { font-variant-numeric: tabular-nums; }
 .chk { display: flex; align-items: center; gap: 4px; color: var(--muted); user-select: none; }
 .tablewrap { overflow: auto; max-height: 60vh; border: 1px solid var(--border); border-radius: 6px; }
 table { border-collapse: collapse; width: 100%; }
@@ -197,6 +198,13 @@ const VER_STORE = "logkit.sessions.version";
 const LIMIT = 500;
 const PROJECT_STORE = "logkit.gm.project";
 const state = { month: null, session: null, offset: 0, matched: 0, version: "", project: "" };
+// 서버가 알려 주는 권한과 휴지통 보관 정책. 기본값은 "수정 가능 · 7일 보관".
+let canMutate = true;
+let trashRetentionDays = 7;
+// 늦게 도착한 응답이 최신 선택을 덮어쓰지 않도록 요청마다 증가시키는 순번
+let loadSeq = 0;
+let monthSeq = 0;
+let detailSeq = 0;
 try { state.version = localStorage.getItem(VER_STORE) || ""; } catch (_) {}
 try { state.project = localStorage.getItem(PROJECT_STORE) || ""; } catch (_) {}
 
@@ -210,11 +218,12 @@ function setStatus(text, isErr) {
   el.textContent = text;
   el.className = isErr ? "status err" : "status";
 }
+function showError(err) { setStatus(String((err && err.message) || err), true); }
 async function api(path, opts = {}) {
   opts.headers = Object.assign({ "X-Api-Key": getKey() }, opts.headers || {});
   const res = await fetch(path, opts);
   if (res.status === 401) throw new Error("인증 실패 — API 키를 확인하세요");
-  if (res.status === 403) throw new Error("권한 없음 — 이 키로는 할 수 없는 작업입니다 (업로드 키는 GM 툴에 쓸 수 없습니다)");
+  if (res.status === 403) throw new Error("권한이 부족합니다 (읽기 전용 키이거나 업로드 키입니다)");
   if (!res.ok) throw new Error("HTTP " + res.status + " " + (await res.text()).slice(0, 120));
   return res;
 }
@@ -240,16 +249,37 @@ function fmtDuration(sec) {
   const m = Math.floor(sec / 60);
   return m + "분 " + Math.round(sec % 60) + "초";
 }
-function download(path) {
-  const sep = path.includes("?") ? "&" : "?";
-  location.href = path + sep + "key=" + encodeURIComponent(getKey());
+// 다운로드는 URL에 키를 싣지 않는다. 헤더로 인증하고 blob으로 받아 저장한다.
+function fileNameFrom(res, fallbackName) {
+  const cd = res.headers.get("Content-Disposition") || "";
+  const star = cd.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+  if (star) { try { return decodeURIComponent(star[1].trim()); } catch (_) {} }
+  const plain = cd.match(/filename\s*=\s*"?([^";]+)"?/i);
+  return plain ? plain[1].trim() : fallbackName;
+}
+async function downloadFile(url, fallbackName) {
+  let objectUrl = null;
+  try {
+    const res = await fetch(url, { headers: { "X-Api-Key": getKey() } });
+    if (!res.ok) throw new Error("다운로드 실패 — HTTP " + res.status);
+    const blob = await res.blob();
+    objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objectUrl;
+    a.download = fileNameFrom(res, fallbackName);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setStatus("다운로드 시작 — " + a.download);
+  } catch (err) { showError(err); }
+  finally { if (objectUrl) URL.revokeObjectURL(objectUrl); }
 }
 function num(n) { return Number(n || 0).toLocaleString(); }
 function fmtNum(n) {
   return Number(n || 0).toLocaleString(undefined, { maximumFractionDigits: 2 });
 }
 function rateText(d) {
-  return d.value == null ? "–" : (d.value * 100).toFixed(1) + (d.unit || "%");
+  return d.value == null ? "–" : esc((d.value * 100).toFixed(1) + (d.unit || "%"));
 }
 
 async function loadMonthMetrics() {
@@ -268,9 +298,25 @@ async function loadMonthMetrics() {
     || '<span class="muted">이 달에 집계된 플레이 지표가 없습니다 — 클라이언트에서 GameLogger.Count/Measure를 호출하면 표시됩니다.</span>';
 }
 
+// 읽기 전용 키는 파괴적 버튼을 아예 보여 주지 않는다.
+function applyPermissions() {
+  $("ddel").hidden = !canMutate;
+  $("delmonth").hidden = !canMutate;
+  $("trashempty").hidden = !canMutate;
+}
+// 삭제 확인 문구에 쓰는 휴지통 보관 정책 안내
+function retentionText() {
+  return trashRetentionDays > 0
+    ? "휴지통에서 " + trashRetentionDays + "일 안에 복원할 수 있습니다"
+    : "휴지통 자동 영구 삭제가 비활성화되어 있습니다";
+}
+
 // 프로젝트 목록을 읽어 선택 상자를 채운다. 저장해 둔 프로젝트가 없어졌으면 전체로 돌아간다.
 async function loadProjects() {
   const data = await (await api("/api/projects")).json();
+  canMutate = data.canMutate !== false;
+  trashRetentionDays = Number.isFinite(data.trashRetentionDays) ? data.trashRetentionDays : 7;
+  applyPermissions();
   const sel = $("project");
   sel.innerHTML = "";
   // 프로젝트 열람 키는 자기 프로젝트만 볼 수 있으므로 "전체"를 두지 않는다
@@ -293,8 +339,11 @@ async function loadProjects() {
 }
 
 async function loadMonths(keep) {
+  const seq = ++monthSeq;
   await loadProjects();
+  if (seq !== monthSeq) return false;
   const data = await (await api("/api/months?" + new URLSearchParams({ project: state.project }))).json();
+  if (seq !== monthSeq) return false;
   const sel = $("month");
   sel.innerHTML = "";
   if (data.months.length === 0) {
@@ -318,54 +367,67 @@ async function loadMonths(keep) {
       ' · 오류 <b class="e">' + num(cur.errors) + "</b>" +
       ' · 예외 <b class="x">' + num(cur.exceptions) + "</b>"
     : "요약 데이터가 없습니다. 클라이언트가 로그를 올리면 여기에 집계됩니다.";
+  return true;
 }
 
 async function loadSessions() {
-  if (!state.month) { $("sbody").innerHTML = ""; $("scount").textContent = ""; return; }
-  const p = new URLSearchParams({ month: state.month });
-  if (state.project) p.set("project", state.project);
-  const ver = state.version;
-  if (ver) p.set("version", ver);
-  if ($("sq").value.trim()) p.set("q", $("sq").value.trim());
-  if ($("sonly").checked) p.set("onlyIssues", "true");
-  p.set("sort", $("ssort").value);
-  let data = await (await api("/api/sessions?" + p)).json();
-  if (ver && !data.versions.includes(ver)) {
-    // 저장해 둔 버전이 이 달에 없으면 모든 버전으로 다시 조회
-    p.delete("version");
-    data = await (await api("/api/sessions?" + p)).json();
+  const seq = ++loadSeq;
+  if (!state.month) {
+    $("sbody").innerHTML = "";
+    $("scount").textContent = "";
+    $("sempty").hidden = false;
+    return;
   }
-  renderVersions(data.versions, data.versions.includes(ver) ? ver : "");
-  state.session = null;
-  $("detail").hidden = true;
-  $("dmetrics").innerHTML = "";
-  const body = $("sbody");
-  body.innerHTML = "";
-  $("sempty").hidden = data.sessions.length > 0;
-  $("scount").textContent = num(data.count) + "세션";
-  for (const s of data.sessions) {
-    const tr = document.createElement("tr");
-    tr.className = "click";
-    tr.innerHTML =
-      "<td>" + esc(toLocal(s.dateUtc)) + "</td>" +
-      "<td>" + esc(endLocal(s.dateUtc, s.durationSec, true)) + "</td>" +
-      "<td>" + esc(s.platform) + (s.isEditor ? ' <span class="badge ed">에디터</span>' : "") + "</td>" +
-      "<td>" + esc(s.appVersion) + "</td>" +
-      "<td>" + esc(fmtDuration(s.durationSec)) + "</td>" +
-      "<td>" + num(s.total) + "</td>" +
-      '<td class="w">' + (s.warnings ? num(s.warnings) : "") + "</td>" +
-      '<td class="e">' + (s.errors ? num(s.errors) : "") + "</td>" +
-      '<td class="x">' + (s.exceptions ? num(s.exceptions) : "") + "</td>" +
-      "<td>" + (s.endedCleanly ? '<span class="badge ok">정상</span>' : '<span class="badge crash">비정상</span>') + "</td>" +
-      '<td class="id">' + esc(s.sessionId) + "</td>";
-    tr.onclick = () => {
-      document.querySelectorAll("#sbody tr").forEach((r) => r.classList.remove("sel"));
-      tr.classList.add("sel");
-      openSession(s.sessionId);
-    };
-    body.appendChild(tr);
+  try {
+    const p = new URLSearchParams({ month: state.month });
+    if (state.project) p.set("project", state.project);
+    const ver = state.version;
+    if (ver) p.set("version", ver);
+    if ($("sq").value.trim()) p.set("q", $("sq").value.trim());
+    if ($("sonly").checked) p.set("onlyIssues", "true");
+    p.set("sort", $("ssort").value);
+    let data = await (await api("/api/sessions?" + p)).json();
+    if (seq !== loadSeq) return;
+    if (ver && !data.versions.includes(ver)) {
+      // 저장해 둔 버전이 이 달에 없으면 모든 버전으로 다시 조회
+      p.delete("version");
+      data = await (await api("/api/sessions?" + p)).json();
+      if (seq !== loadSeq) return;
+    }
+    renderVersions(data.versions, data.versions.includes(ver) ? ver : "");
+    state.session = null;
+    $("detail").hidden = true;
+    $("dmetrics").innerHTML = "";
+    const body = $("sbody");
+    body.innerHTML = "";
+    $("sempty").hidden = data.sessions.length > 0;
+    $("scount").textContent = num(data.count) + "세션";
+    for (const s of data.sessions) {
+      const tr = document.createElement("tr");
+      tr.className = "click";
+      tr.innerHTML =
+        "<td>" + esc(toLocal(s.dateUtc)) + "</td>" +
+        "<td>" + esc(endLocal(s.dateUtc, s.durationSec, true)) + "</td>" +
+        "<td>" + esc(s.platform) + (s.isEditor ? ' <span class="badge ed">에디터</span>' : "") + "</td>" +
+        "<td>" + esc(s.appVersion) + "</td>" +
+        "<td>" + esc(fmtDuration(s.durationSec)) + "</td>" +
+        "<td>" + num(s.total) + "</td>" +
+        '<td class="w">' + (s.warnings ? num(s.warnings) : "") + "</td>" +
+        '<td class="e">' + (s.errors ? num(s.errors) : "") + "</td>" +
+        '<td class="x">' + (s.exceptions ? num(s.exceptions) : "") + "</td>" +
+        "<td>" + (s.endedCleanly ? '<span class="badge ok">정상</span>' : '<span class="badge crash">비정상</span>') + "</td>" +
+        '<td class="id">' + esc(s.sessionId) + "</td>";
+      tr.onclick = () => {
+        document.querySelectorAll("#sbody tr").forEach((r) => r.classList.remove("sel"));
+        tr.classList.add("sel");
+        openSession(s.sessionId).catch(showError);
+      };
+      body.appendChild(tr);
+    }
+    await loadMonthMetrics();
+  } catch (err) {
+    if (seq === loadSeq) showError(err);
   }
-  await loadMonthMetrics();
 }
 
 function renderVersions(versions, current) {
@@ -383,10 +445,13 @@ async function openSession(id) {
   await loadDetail();
 }
 
+function selectedLevels() {
+  return ["Info", "Warning", "Error", "Assert", "Exception"].filter((l) => $("lv-" + l).checked);
+}
+
 function detailQuery(offset) {
   const p = new URLSearchParams();
-  const levels = ["Info", "Warning", "Error", "Assert", "Exception"]
-    .filter((l) => $("lv-" + l).checked);
+  const levels = selectedLevels();
   if (levels.length > 0 && levels.length < 5) p.set("levels", levels.join(","));
   if ($("dcat").value.trim()) p.set("category", $("dcat").value.trim());
   if ($("dscene").value.trim()) p.set("scene", $("dscene").value.trim());
@@ -396,60 +461,84 @@ function detailQuery(offset) {
   return p;
 }
 
+// 레벨을 모두 해제하면 서버에 묻지 않고 0건으로 보여 준다(서버 기본값은 전체 레벨).
+function renderDetailEmpty(id) {
+  $("dsid").textContent = id;
+  $("dmeta").innerHTML = "";
+  $("dmetrics").innerHTML = "";
+  $("dpos").textContent = "0 / 0";
+  $("dprev").disabled = true;
+  $("dnext").disabled = true;
+  $("ebody").innerHTML = "";
+  $("eempty").textContent = "레벨을 하나 이상 선택하세요.";
+  $("eempty").hidden = false;
+}
+
 async function loadDetail() {
   const id = state.session;
   if (!id) return;
-  const data = await (await api("/api/sessions/" + encodeURIComponent(id) + "?" + detailQuery(state.offset))).json();
-  if (state.session !== id) return;
-  state.matched = data.matched;
-  $("dmeta").innerHTML =
-    "시작 <b>" + esc(toLocal(data.dateUtc)) + "</b> · 종료 <b>" + esc(endLocal(data.dateUtc, data.durationSec, false)) + "</b> · 지속 <b>" + esc(fmtDuration(data.durationSec)) + "</b> · " +
-    (data.endedCleanly ? '<span class="badge ok">정상 종료</span>' : '<span class="badge crash">비정상 종료</span>') +
-    (data.isEditor ? ' <span class="badge ed">에디터</span>' : "") +
-    " · 플랫폼 <b>" + esc(data.platform) + "</b> · 버전 <b>" + esc(data.appVersion) + "</b>" +
-    " · 로그 <b>" + num(data.total) + "</b>" +
-    ' · 경고 <b class="w">' + num(data.warnings) + "</b>" +
-    ' · 오류 <b class="e">' + num(data.errors) + "</b>" +
-    ' · 예외 <b class="x">' + num(data.exceptions) + "</b>" +
-    (data.hasCsv ? "" : ' · <span class="e">세션 파일 없음(요약만 존재)</span>');
-  $("dpos").textContent = data.matched === 0
-    ? "0 / 0"
-    : (state.offset + 1) + "–" + (state.offset + data.returned) + " / " + num(data.matched);
-  $("dprev").disabled = state.offset <= 0;
-  $("dnext").disabled = state.offset + data.returned >= data.matched;
-
-  let metricsHtml = "";
-  if (data.derived && data.derived.length) {
-    metricsHtml += '<div class="row">' + data.derived.map((d) =>
-      '<span class="chip rate"><b>' + esc(d.name) + "</b> " + rateText(d) + '</span>').join("") + "</div>";
+  const seq = ++detailSeq;
+  if (selectedLevels().length === 0) {
+    state.matched = 0;
+    renderDetailEmpty(id);
+    return;
   }
-  const metrics = data.metrics || [];
-  if (metrics.length) {
-    let rows = "";
-    for (const m of metrics) {
-      rows += "<tr><td>" + esc(m.key) + "</td><td>" + num(m.count) + "</td><td>"
-        + (m.count ? fmtNum(m.avg) : "–") + "</td><td>" + fmtNum(m.sum) + "</td></tr>";
+  try {
+    const data = await (await api("/api/sessions/" + encodeURIComponent(id) + "?" + detailQuery(state.offset))).json();
+    if (seq !== detailSeq || state.session !== id) return;
+    state.matched = data.matched;
+    $("dmeta").innerHTML =
+      "시작 <b>" + esc(toLocal(data.dateUtc)) + "</b> · 종료 <b>" + esc(endLocal(data.dateUtc, data.durationSec, false)) + "</b> · 지속 <b>" + esc(fmtDuration(data.durationSec)) + "</b> · " +
+      (data.endedCleanly ? '<span class="badge ok">정상 종료</span>' : '<span class="badge crash">비정상 종료</span>') +
+      (data.isEditor ? ' <span class="badge ed">에디터</span>' : "") +
+      " · 플랫폼 <b>" + esc(data.platform) + "</b> · 버전 <b>" + esc(data.appVersion) + "</b>" +
+      " · 로그 <b>" + num(data.total) + "</b>" +
+      ' · 경고 <b class="w">' + num(data.warnings) + "</b>" +
+      ' · 오류 <b class="e">' + num(data.errors) + "</b>" +
+      ' · 예외 <b class="x">' + num(data.exceptions) + "</b>" +
+      (data.hasCsv ? "" : ' · <span class="e">세션 파일 없음(요약만 존재)</span>');
+    $("dpos").textContent = data.matched === 0
+      ? "0 / 0"
+      : (state.offset + 1) + "–" + (state.offset + data.returned) + " / " + num(data.matched);
+    $("dprev").disabled = state.offset <= 0;
+    $("dnext").disabled = state.offset + data.returned >= data.matched;
+
+    let metricsHtml = "";
+    if (data.derived && data.derived.length) {
+      metricsHtml += '<div class="row">' + data.derived.map((d) =>
+        '<span class="chip rate"><b>' + esc(d.name) + "</b> " + rateText(d) + '</span>').join("") + "</div>";
     }
-    metricsHtml += '<div class="tablewrap" style="max-height:200px"><table>'
-      + '<thead><tr><th>지표</th><th>횟수</th><th>평균</th><th>합계</th></tr></thead><tbody>' + rows + "</tbody></table></div>";
-  }
-  $("dmetrics").innerHTML = metricsHtml;
+    const metrics = data.metrics || [];
+    if (metrics.length) {
+      let rows = "";
+      for (const m of metrics) {
+        rows += "<tr><td>" + esc(m.key) + "</td><td>" + num(m.count) + "</td><td>"
+          + (m.count ? fmtNum(m.avg) : "–") + "</td><td>" + fmtNum(m.sum) + "</td></tr>";
+      }
+      metricsHtml += '<div class="tablewrap" style="max-height:200px"><table>'
+        + '<thead><tr><th>지표</th><th>횟수</th><th>평균</th><th>합계</th></tr></thead><tbody>' + rows + "</tbody></table></div>";
+    }
+    $("dmetrics").innerHTML = metricsHtml;
 
-  const body = $("ebody");
-  body.innerHTML = "";
-  $("eempty").hidden = data.entries.length > 0;
-  for (const e of data.entries) {
-    const tr = document.createElement("tr");
-    tr.className = "click";
-    const lv = (e.level || "info").toLowerCase();
-    tr.innerHTML =
-      "<td>" + esc(toLocal(e.timestampUtc)) + "</td>" +
-      '<td><span class="lv ' + esc(lv) + '">' + esc(e.level) + "</span></td>" +
-      "<td>" + esc(e.category) + "</td>" +
-      "<td>" + esc(e.scene) + "</td>" +
-      '<td class="msg">' + esc(e.message.split("\n")[0]) + "</td>";
-    tr.onclick = () => toggleRow(tr, e);
-    body.appendChild(tr);
+    const body = $("ebody");
+    body.innerHTML = "";
+    $("eempty").textContent = "조건에 맞는 항목이 없습니다.";
+    $("eempty").hidden = data.entries.length > 0;
+    for (const e of data.entries) {
+      const tr = document.createElement("tr");
+      tr.className = "click";
+      const lv = (e.level || "info").toLowerCase();
+      tr.innerHTML =
+        "<td>" + esc(toLocal(e.timestampUtc)) + "</td>" +
+        '<td><span class="lv ' + esc(lv) + '">' + esc(e.level) + "</span></td>" +
+        "<td>" + esc(e.category) + "</td>" +
+        "<td>" + esc(e.scene) + "</td>" +
+        '<td class="msg">' + esc(e.message.split("\n")[0]) + "</td>";
+      tr.onclick = () => toggleRow(tr, e);
+      body.appendChild(tr);
+    }
+  } catch (err) {
+    if (seq === detailSeq) showError(err);
   }
 }
 
@@ -471,23 +560,31 @@ function toggleRow(tr, e) {
 }
 
 async function refreshAll() {
-  await loadMonths(state.month);
-  await loadSessions();
-  await loadTrash();
+  try {
+    if (!(await loadMonths(state.month))) return;
+    await loadSessions();
+    await loadTrash();
+  } catch (err) { showError(err); }
 }
 
 // ─── 휴지통 ───
 async function loadTrash() {
   const data = await (await api("/api/trash")).json();
   $("trashcount").textContent = data.items.length ? "(" + num(data.items.length) + ")" : "";
-  $("trashinfo").textContent = "삭제한 세션은 " + data.retentionDays + "일 동안 보관한 뒤 자동으로 영구 삭제됩니다 · " + num(data.items.length) + "건";
+  $("trashinfo").textContent = (data.retentionDays > 0
+    ? "삭제한 세션은 " + data.retentionDays + "일 동안 보관한 뒤 자동으로 영구 삭제됩니다"
+    : "휴지통 자동 영구 삭제가 비활성화되어 있습니다") + " · " + num(data.items.length) + "건";
   $("trashnone").hidden = data.items.length > 0;
-  $("trashempty").disabled = data.items.length === 0;
+  $("trashempty").disabled = data.items.length === 0 || !canMutate;
   const body = $("trashbody");
   body.innerHTML = "";
   for (const item of data.items) {
     const r = item.row || {};
     const tr = document.createElement("tr");
+    // 읽기 전용 키에는 복원/영구 삭제 버튼을 만들지 않는다
+    const acts = canMutate
+      ? '<td style="white-space:nowrap"><button data-act="restore">복원</button> <button data-act="purge" class="danger">영구 삭제</button></td>'
+      : "<td></td>";
     tr.innerHTML =
       "<td>" + esc(toLocal(item.deletedUtc)) + "</td>" +
       "<td>" + esc(toLocal(item.purgeAtUtc)) + "</td>" +
@@ -496,9 +593,11 @@ async function loadTrash() {
       "<td>" + esc(r.appVersion || "–") + "</td>" +
       "<td>" + (r.total != null ? num(r.total) : "–") + "</td>" +
       '<td class="id">' + esc(item.sessionId) + "</td>" +
-      '<td style="white-space:nowrap"><button data-act="restore">복원</button> <button data-act="purge" class="danger">영구 삭제</button></td>';
-    tr.querySelector('[data-act="restore"]').onclick = () => trashAction(item.sessionId, "restore");
-    tr.querySelector('[data-act="purge"]').onclick = () => trashAction(item.sessionId, "purge");
+      acts;
+    if (canMutate) {
+      tr.querySelector('[data-act="restore"]').onclick = () => trashAction(item.sessionId, "restore");
+      tr.querySelector('[data-act="purge"]').onclick = () => trashAction(item.sessionId, "purge");
+    }
     body.appendChild(tr);
   }
 }

@@ -36,6 +36,91 @@ public sealed class SessionOwnershipException : InvalidOperationException
     public SessionOwnershipException(string sessionId, string message) : base(message) => SessionId = sessionId;
 }
 
+/// <summary>월 삭제 중에는 집계기가 같은 요약을 갱신하지 못하도록 기존 월 파일 잠금을 사용한다.</summary>
+public static class MonthSummaryRemoval
+{
+    public static (int Sessions, bool DeletedFile) Remove(SessionSummary summary, string month, Action<SessionRow> archive)
+    {
+        if (!Regex.IsMatch(month, @"\A[0-9]{4}-[0-9]{2}\z"))
+            throw new ArgumentException("월 형식이 잘못되었습니다.", nameof(month));
+
+        string directory = Path.GetFullPath(summary.SummaryDirectory);
+        string target = Path.Combine(directory, month + ".csv");
+        if (!File.Exists(target))
+            return (0, false);
+
+        string[] files = Directory.GetFiles(directory, "*.csv")
+            .Where(path => Regex.IsMatch(Path.GetFileName(path), @"\A[0-9]{4}-[0-9]{2}\.csv\z"))
+            .Order(StringComparer.Ordinal).ToArray();
+        List<SemaphoreSlim> held = new();
+        try
+        {
+            foreach (string file in files)
+            {
+                SemaphoreSlim gate = FileLocks.Get(file);
+                gate.Wait();
+                held.Add(gate);
+            }
+            if (!files.Contains(target, StringComparer.Ordinal) || !File.Exists(target))
+                return (0, false);
+
+            Dictionary<string, SessionRow> rows = summary.GetMonthSessions(month)
+                .DistinctBy(row => row.SessionId).ToDictionary(row => row.SessionId, StringComparer.Ordinal);
+            // 같은 ID가 다른 달에도 있으면 개별 삭제의 FindSession처럼 최신 행을 보관한다.
+            foreach (string file in files.Where(path => string.CompareOrdinal(path, target) > 0))
+            {
+                foreach (SessionRow row in summary.GetMonthSessions(Path.GetFileNameWithoutExtension(file)).DistinctBy(row => row.SessionId))
+                {
+                    if (rows.ContainsKey(row.SessionId))
+                        rows[row.SessionId] = row;
+                }
+            }
+
+            HashSet<string> moved = new(StringComparer.Ordinal);
+            try
+            {
+                foreach (SessionRow row in rows.Values)
+                {
+                    archive(row);
+                    moved.Add(row.SessionId);
+                }
+            }
+            finally
+            {
+                // 이동 도중 실패해도 성공한 세션만 활성 요약에서 제외한다.
+                foreach (string file in files)
+                {
+                    if (moved.Count > 0 && (file != target || moved.Count != rows.Count))
+                        RemoveRows(file, moved);
+                }
+            }
+            File.Delete(target);
+            return (moved.Count, true);
+        }
+        finally
+        {
+            foreach (SemaphoreSlim gate in held)
+                gate.Release();
+        }
+    }
+
+    private static void RemoveRows(string path, HashSet<string> removed)
+    {
+        if (!File.Exists(path))
+            return;
+        List<string[]> rows = CsvText.ParseRows(StorageFile.ReadText(path));
+        if (rows.Count <= 1)
+            return;
+        string[] header = rows[0];
+        if (rows.RemoveAll(row => row != header && row.Length > 0 && removed.Contains(row[0])) == 0)
+            return;
+        StringBuilder csv = new();
+        foreach (string[] row in rows)
+            csv.AppendJoin(',', row.Select(CsvSessionStore.EscapeCsvField)).Append("\r\n");
+        StorageFile.WriteAtomicText(path, csv.ToString(), new UTF8Encoding(true));
+    }
+}
+
 /// <summary>
 /// 세션 원본 CSV와 raw gzip을 디스크에 기록하는 저장소.
 /// sessionId와 로그 항목을 받아 data/sessions, data/raw 아래 파일을 교체 쓰며, 파일 단위 잠금으로 깨진 CSV를 막는다.
@@ -309,15 +394,45 @@ public sealed class CsvSessionStore
     /// <summary>파트 CSV를 번호순으로 이어 붙여 통합 세션 CSV를 교체 기록한다.</summary>
     private void RebuildMergedCsv(string sessionId)
     {
-        StringBuilder builder = new StringBuilder();
-        builder.Append(SESSION_HEADER).Append(CRLF);
-        foreach ((int _, string partFile) in SortPartFiles(sessionId,
-            GetFilesIfPresent(SessionsDirectory, sessionId + ".p*.csv"), _partFilePattern))
+        string path = SessionCsvPath(sessionId);
+        string temp = $"{path}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+        bool ownsTemp = false;
+        try
         {
-            builder.Append(StorageFile.ReadText(partFile));
-        }
+            using (FileStream merged = new(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                ownsTemp = true;
+                merged.Write(_utf8Bom.Preamble);
+                merged.Write(Encoding.UTF8.GetBytes(SESSION_HEADER + CRLF));
+                Span<byte> prefix = stackalloc byte[3];
+                foreach ((int _, string partFile) in SortPartFiles(sessionId,
+                    GetFilesIfPresent(SessionsDirectory, sessionId + ".p*.csv"), _partFilePattern))
+                {
+                    using FileStream part = StorageFile.OpenRead(partFile);
+                    int read = part.ReadAtLeast(prefix, prefix.Length, throwOnEndOfStream: false);
+                    if (!prefix[..read].SequenceEqual(_utf8Bom.Preamble))
+                        merged.Write(prefix[..read]);
+                    part.CopyTo(merged, 64 * 1024);
+                }
+            }
 
-        StorageFile.WriteAtomicText(SessionCsvPath(sessionId), builder.ToString(), _utf8Bom);
+            try
+            {
+                File.Move(temp, path, overwrite: true);
+                ownsTemp = false;
+            }
+            catch (Exception ex) when (OperatingSystem.IsWindows() && (ex is UnauthorizedAccessException
+                || (ex is IOException && (ex.HResult & 0xffff) is 32 or 33)))
+            {
+                // 다운로드 중인 파일은 삭제 공유 핸들을 지원하는 교체 경로를 쓴다.
+                StorageFile.WriteAtomicBytes(path, File.ReadAllBytes(temp));
+            }
+        }
+        finally
+        {
+            if (ownsTemp)
+                File.Delete(temp);
+        }
     }
 
     private SessionMeta? ReadOwnerMeta(string sessionId)
@@ -597,15 +712,15 @@ public sealed class CsvSessionStore
     /// </summary>
     public bool RestoreSessionFiles(string sessionId, string sourceRoot)
     {
-        if (SessionFiles(sessionId).Count > 0)
-        {
-            return false;
-        }
-
         SemaphoreSlim gate = FileLocks.Get(MetaPath(sessionId));
         gate.Wait();
         try
         {
+            if (SessionFiles(sessionId, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal).Count > 0)
+            {
+                return false;
+            }
+
             foreach ((string folder, string directory) in new[] { ("sessions", SessionsDirectory), ("raw", RawDirectory) })
             {
                 string source = Path.Combine(sourceRoot, folder);
@@ -677,7 +792,7 @@ public sealed class CsvSessionStore
     /// </summary>
     public int DeleteExpiredRawFiles()
     {
-        if (!_options.KeepRawJsonl || _options.RawRetentionDays <= 0 || !Directory.Exists(RawDirectory))
+        if (_options.RawRetentionDays <= 0 || !Directory.Exists(RawDirectory))
         {
             return 0;
         }
@@ -691,14 +806,27 @@ public sealed class CsvSessionStore
                 continue;
             }
 
+            string name = Path.GetFileName(file);
+            Match part = _rawPartFilePattern.Match(name);
+            string id = part.Success ? part.Groups["id"].Value : Path.GetFileNameWithoutExtension(Path.GetFileNameWithoutExtension(name));
+            SemaphoreSlim gate = FileLocks.Get(MetaPath(id));
+            gate.Wait();
             try
             {
-                File.Delete(file);
-                deleted++;
+                // 스캔 후 업로드나 복원이 같은 이름의 파일을 교체했을 수 있다.
+                if (File.Exists(file) && File.GetLastWriteTimeUtc(file) < deadline)
+                {
+                    File.Delete(file);
+                    deleted++;
+                }
             }
             catch (IOException ex)
             {
                 Console.WriteLine($"raw delete failed: {file} ({ex.Message})");
+            }
+            finally
+            {
+                gate.Release();
             }
         }
 
@@ -714,6 +842,12 @@ public sealed class CsvSessionStore
         if (string.IsNullOrEmpty(value))
         {
             return string.Empty;
+        }
+
+        if (value[0] is '=' or '+' or '@' or '\t' or '\r'
+            || (value[0] == '-' && (value.Length == 1 || (!char.IsAsciiDigit(value[1]) && value[1] != '.'))))
+        {
+            value = "'" + value;
         }
 
         bool needsQuote = value.Contains(',') || value.Contains('"') || value.Contains('\n') || value.Contains('\r');
@@ -746,7 +880,10 @@ public sealed class CsvSessionStore
     private static string NormalizeField(string? value, int maxChars)
     {
         string normalized = NormalizeNewlines(value);
-        return normalized.Length <= maxChars ? normalized : normalized[..maxChars];
+        if (normalized.Length > maxChars)
+            normalized = normalized[..maxChars];
+        // 첫 CR이 LF로 바뀌어도 CSV 수식 방지 처리를 유지한다.
+        return value?.StartsWith('\r') == true ? "'" + normalized : normalized;
     }
 
     /// <summary>

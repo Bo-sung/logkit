@@ -117,6 +117,7 @@ public static class MetricMath
     /// <summary>지표 CSV의 sum 필드를 불러올 때 쓰는 고정 문화권 파싱이다.</summary>
     public static double ParseSum(string text)
     {
-        return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double value) ? value : 0.0;
+        return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double value)
+            && double.IsFinite(value) ? value : 0d;
     }
 }

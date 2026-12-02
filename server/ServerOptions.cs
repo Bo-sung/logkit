@@ -35,6 +35,12 @@ public sealed class ServerOptions : StorageOptions
     /// <summary>gzip 수신 본문 상한(바이트). 초과 시 413.</summary>
     public long MaxBodyBytes { get; set; } = 5242880L;
 
+    /// <summary>수신함 대기 파일 용량 상한(바이트). 0 이하면 무제한이다.</summary>
+    public long MaxInboxBytes { get; set; } = 512L * 1024 * 1024;
+
+    /// <summary>IP와 키 조합별 분당 업로드 횟수 상한. 0 이하면 무제한이다.</summary>
+    public int UploadRateLimitPerMinute { get; set; } = 600;
+
     private long _maxDecompressedBytes = 67_108_864L; // 64 MiB
 
     /// <summary>압축 해제 후 본문 상한(바이트). 초과 시 413.</summary>
