@@ -14,7 +14,7 @@ logkit/
 └─ README.md
 ```
 
-`server/core/`는 지금은 이 저장소에서 직접 추적한다. 별도 저장소(`logkit-core`)로 떼어내 서브모듈로 두는 것이 목표다.
+`server/core/`는 별도 저장소([Bo-sung/logkit-core](https://github.com/Bo-sung/logkit-core))의 Git 서브모듈이다. 처음 받을 때는 `git clone --recurse-submodules https://github.com/Bo-sung/logkit.git`으로 복제한다.
 
 ## 데이터 흐름
 
@@ -119,6 +119,8 @@ ssh -i ~/.ssh/<키파일> <OPERATOR_USER>@<LOG_SERVER_HOST> 'cat <SECRETS_DIR>/<
 | DataPath | `data` | CSV·raw 저장 위치(프로세스 작업 디렉터리 기준, 절대 경로 권장) |
 | MaxBodyBytes | 5242880 | gzip 본문 상한(초과 413) |
 | MaxDecompressedBytes | 67108864 | 압축 해제 상한(64 MiB). 넘으면 202 응답 뒤 비동기로 `data/inbox/failed/`에 격리 |
+| MaxInboxBytes | 536870912 | 수신함 총 대기 용량 상한(512 MiB, 0 이하 무제한). 넘으면 503 반환 |
+| UploadRateLimitPerMinute | 600 | 업로드 분당 요청 제한(0 이하 무제한). 초과 시 429 반환 |
 | KeepRawJsonl / RawRetentionDays | true / 90 | 원문 보존 여부와 기간 |
 | InboxProcessIntervalSeconds | 2 | 업로드가 오면 이만큼 더 기다렸다가 그사이 도착분까지 한 번에 처리 |
 

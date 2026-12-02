@@ -13,7 +13,7 @@ Count/Measure 지표 → sessions/{id}.metrics.csv 저장 → 세션·월 단위
 분석 서버 → /api/export/* 로 세션 복사 → 게임별 분석(버전·가설·총기·리플레이)
 ```
 
-구성: `server/` (이 서버, 실행 프로젝트) · `core/` (세션 저장 형식·파서·인증을 담은 공용 라이브러리. 지금은 이 저장소에서 직접 추적하며, 별도 저장소 `logkit-core`로 떼어내 서브모듈로 두는 것이 목표). 게임별 분석 서버는 별도 저장소의 게임별 분석 서버다.
+구성: `server/` (이 서버, 실행 프로젝트) · `core/` (세션 저장 형식·파서·인증을 담은 공용 라이브러리, [Bo-sung/logkit-core](https://github.com/Bo-sung/logkit-core) Git 서브모듈). 게임별 분석 서버는 별도 저장소([logkit-analytics-template](https://github.com/Bo-sung/logkit-analytics-template) 기반)다. 처음 복제할 때는 `git clone --recurse-submodules`를 쓴다.
 
 ## 실행
 
@@ -37,6 +37,8 @@ dotnet run        # http://0.0.0.0:5000 에서 대기
 | DataPath | `data` | CSV·raw 저장 루트(프로세스 작업 디렉터리 기준, 상시 운영 시 절대 경로 권장) |
 | MaxBodyBytes | 5242880 | gzip 본문 상한(초과 시 413) |
 | MaxDecompressedBytes | 67108864 | 압축 해제 상한(64 MiB). 넘는 본문은 202 응답 뒤 비동기로 `data/inbox/failed/`에 격리된다 |
+| MaxInboxBytes | 536870912 | 수신함 총 대기 용량 상한(512 MiB, 0 이하 무제한). 초과 시 503 반환 |
+| UploadRateLimitPerMinute | 600 | `POST /api/logs` 분당 요청 제한(0 이하 무제한). 초과 시 429 반환 |
 | KeepRawJsonl | true | 수신 원문을 `data/raw/`에 보존할지 여부 |
 | RawRetentionDays | 90 | raw 보존 일수. 기동 시 경과분을 삭제 |
 | TrashRetentionDays | 7 | 휴지통 보관 일수. 기동 직후와 매시간 확인해 삭제한 지 이만큼 지난 세션을 영구 삭제(0 이하면 자동 삭제 안 함) |
@@ -80,7 +82,7 @@ dotnet run        # http://0.0.0.0:5000 에서 대기
 
 프로젝트 열람 키(`ProjectReadKeys`)는 조회 범위가 그 프로젝트로 고정된다. 목록·월·지표·내보내기 목록의 `project` 값은 무시되고, 다른 프로젝트 세션의 상세·CSV·원문·내보내기 파일은 404, 여러 프로젝트가 섞인 월 요약 CSV는 403이다. `/api/projects` 응답의 `scope`에 프로젝트 이름이 담기고, GM 툴은 이때 "전체 프로젝트"를 숨긴다.
 
-키 배치 권장: 관리 키는 운영자만, 공용 열람 키(`ReadApiKey`)는 분석 서버의 `IngestApiKey`로만 쓰고, 프로젝트 팀에는 업로드 키와 프로젝트 열람 키만 준다. 프로젝트 업로드 키가 관리 키와 같으면 기동 시 거부(`ArgumentException`)되며, 공용 `UploadApiKey`를 비워 두면 관리 키가 공용 업로드까지 겸하므로 기동 로그에 안내가 남는다. 브라우저 다운로드 링크처럼 헤더를 붙일 수 없는 요청은 `?key=API키` 쿼리로 대신할 수 있다. `/health`와 `/dashboard` 페이지 자체는 예외고, 대시보드가 부르는 `/api` 호출은 전부 검사한다.
+키 배치 권장: 관리 키는 운영자만, 공용 열람 키(`ReadApiKey`)는 분석 서버의 `IngestApiKey`로만 쓰고, 프로젝트 팀에는 업로드 키와 프로젝트 열람 키만 준다. 프로젝트 업로드 키가 관리 키와 같으면 기동 시 거부(`ArgumentException`)되며, 공용 `UploadApiKey`를 비워 두면 관리 키가 공용 업로드까지 겸하므로 기동 로그에 안내가 남는다. `?key=` 쿼리 인증은 `GET` 다운로드 경로(`/api/sessions/*/csv|raw`, `/api/summary/*.csv`, `/api/export/sessions/*/*`)에서만 허용되며, 변경·목록 API에서는 반드시 `X-Api-Key` 헤더를 써야 한다(GM 툴 다운로드는 헤더 기반 Blob 방식을 사용한다). `/health`와 `/dashboard` 페이지 자체는 예외고, 대시보드가 부르는 `/api` 호출은 전부 검사한다.
 
 ```bash
 # 월 목록과 세션 검색

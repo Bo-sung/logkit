@@ -846,7 +846,7 @@ try {
         # ---------- 2. Repository ----------
         Write-Step 'create repository from template'
         $ledger.RepoCreated = $true
-        Invoke-NativeCommand -FilePath 'git' -Arguments @('clone', '-q', $resolvedTemplate, $repo) -FailureMessage 'git clone failed' | Out-Null
+        Invoke-NativeCommand -FilePath 'git' -Arguments @('clone', '-q', '--recurse-submodules', $resolvedTemplate, $repo) -FailureMessage 'git clone failed' | Out-Null
         Push-Location -LiteralPath $repo
         $ledger.LocationPushed = $true
 
