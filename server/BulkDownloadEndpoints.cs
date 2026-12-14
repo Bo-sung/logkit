@@ -39,6 +39,7 @@ public static class BulkDownloadEndpoints
         string month,
         string? format,
         string? project,
+        bool? excludeEditor,
         HttpContext context,
         CsvSessionStore store,
         SessionSummary summary)
@@ -56,8 +57,9 @@ public static class BulkDownloadEndpoints
             return;
         }
 
+        bool skipEditor = excludeEditor == true;
         string? effectiveProject = EffectiveProject(context, project);
-        List<SessionRow> rows = ScopedRows(month, effectiveProject, context, store, summary);
+        List<SessionRow> rows = ScopedRows(month, effectiveProject, skipEditor, context, store, summary);
         List<BulkEntry> entries = new();
         List<string> sessionIds = new();
         foreach (SessionRow row in rows)
@@ -92,7 +94,7 @@ public static class BulkDownloadEndpoints
             return;
         }
 
-        string fileName = DownloadFileName(month, effectiveProject, normalized + ".zip");
+        string fileName = DownloadFileName(month, effectiveProject, skipEditor, normalized + ".zip");
         context.Response.StatusCode = StatusCodes.Status200OK;
         context.Response.ContentType = "application/zip";
         context.Response.Headers.ContentDisposition = $"attachment; filename=\"{fileName}\"";
@@ -116,6 +118,7 @@ public static class BulkDownloadEndpoints
                     "LogKit month download\r\n" +
                     "month=" + month + "\r\n" +
                     "project=" + (string.IsNullOrEmpty(effectiveProject) ? "(all)" : effectiveProject) + "\r\n" +
+                    "excludeEditor=" + (skipEditor ? "true" : "false") + "\r\n" +
                     "format=" + normalized + "\r\n" +
                     "generatedUtc=" + DateTime.UtcNow.ToString("O") + "\r\n" +
                     "sessions=" + sessionIds.Count + "\r\n" +
@@ -163,6 +166,7 @@ public static class BulkDownloadEndpoints
     private static async Task HandleMonthCsvAsync(
         string month,
         string? project,
+        bool? excludeEditor,
         HttpContext context,
         CsvSessionStore store,
         SessionSummary summary)
@@ -173,9 +177,10 @@ public static class BulkDownloadEndpoints
             return;
         }
 
+        bool skipEditor = excludeEditor == true;
         string? effectiveProject = EffectiveProject(context, project);
         List<(string SessionId, string Path)> files = new();
-        foreach (SessionRow row in ScopedRows(month, effectiveProject, context, store, summary))
+        foreach (SessionRow row in ScopedRows(month, effectiveProject, skipEditor, context, store, summary))
         {
             string path = store.SessionCsvPath(row.SessionId);
             if (File.Exists(path))
@@ -191,7 +196,7 @@ public static class BulkDownloadEndpoints
             return;
         }
 
-        string fileName = DownloadFileName(month, effectiveProject, "csv");
+        string fileName = DownloadFileName(month, effectiveProject, skipEditor, "csv");
         context.Response.StatusCode = StatusCodes.Status200OK;
         context.Response.ContentType = "text/csv; charset=utf-8";
         context.Response.Headers.ContentDisposition = $"attachment; filename=\"{fileName}\"";
@@ -226,11 +231,13 @@ public static class BulkDownloadEndpoints
     private static List<SessionRow> ScopedRows(
         string month,
         string? project,
+        bool excludeEditor,
         HttpContext context,
         CsvSessionStore store,
         SessionSummary summary)
     {
         return summary.GetMonthSessions(month)
+            .Where(row => !excludeEditor || !row.IsEditor)
             .Where(row => SessionSummary.ProjectMatches(row, project))
             .Where(row => CsvSessionStore.IsValidSessionId(row.SessionId))
             .Where(row => Program.CanReadSession(context, summary, store, row.SessionId))
@@ -386,13 +393,14 @@ public static class BulkDownloadEndpoints
         }
     }
 
-    /// <summary>월과 프로젝트를 넣은 다운로드 파일명을 만든다. 파일명에 못 쓰는 문자는 밑줄로 바꾼다.</summary>
-    private static string DownloadFileName(string month, string? project, string suffix)
+    /// <summary>월과 프로젝트·에디터 제외 여부를 넣은 다운로드 파일명을 만든다. 파일명에 못 쓰는 문자는 밑줄로 바꾼다.</summary>
+    private static string DownloadFileName(string month, string? project, bool excludeEditor, string suffix)
     {
         string projectPart = string.IsNullOrWhiteSpace(project)
             ? string.Empty
             : "-" + SanitizeFileNamePart(project);
-        return "logkit-" + month + projectPart + "." + suffix;
+        string editorPart = excludeEditor ? "-noeditor" : string.Empty;
+        return "logkit-" + month + projectPart + editorPart + "." + suffix;
     }
 
     private static string SanitizeFileNamePart(string value)

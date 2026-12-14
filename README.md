@@ -141,7 +141,7 @@ ssh -i ~/.ssh/<키파일> <OPERATOR_USER>@<LOG_SERVER_HOST> 'cat <SECRETS_DIR>/<
 | `GET /api/sessions/{id}/csv` · `/raw` | 필요 | 세션 CSV · 수신 원문 내려받기 |
 | `DELETE /api/sessions/{id}` · `/api/months/{yyyy-MM}` | 필요 | 세션 삭제 · 월 전체 삭제 |
 | `GET /api/summary/{yyyy-MM}.csv` | 필요 | 월별 요약 CSV 다운로드 |
-| `GET /api/downloads/months/{yyyy-MM}.csv` · `.zip?format=csv\|raw` | 필요 | 월 전체 통합 CSV · 세션별 CSV/원문 ZIP 일괄 다운로드 |
+| `GET /api/downloads/months/{yyyy-MM}.csv` · `.zip?format=csv\|raw` | 필요 | 월 전체 통합 CSV · 세션별 CSV/원문 ZIP 일괄 다운로드(`excludeEditor=true` 지원) |
 
 ```bash
 # 요약 열람

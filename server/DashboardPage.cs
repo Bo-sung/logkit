@@ -107,6 +107,7 @@ nav.pages b { color: var(--text); font-weight: 600; }
       <select id="project" style="min-width:120px" title="프로젝트"></select>
       <select id="month" style="min-width:170px"></select>
       <button id="refresh">새로고침</button>
+      <label class="chk" title="월 일괄 다운로드에서 Unity 에디터 세션을 제외합니다"><input type="checkbox" id="dlexcludeeditor"> 에디터 제외</label>
       <button id="dlmonthcsv">이 달 통합 CSV</button>
       <button id="dlmonthzipcsv">이 달 전체 CSV ZIP</button>
       <button id="dlmonthzipraw">이 달 전체 RAW ZIP</button>
@@ -200,6 +201,7 @@ const KEY_STORE = "logkit.key";
 const VER_STORE = "logkit.sessions.version";
 const LIMIT = 500;
 const PROJECT_STORE = "logkit.gm.project";
+const DL_EXCLUDE_EDITOR_STORE = "logkit.dl.excludeEditor";
 const state = { month: null, session: null, offset: 0, matched: 0, version: "", project: "" };
 // 서버가 알려 주는 권한과 휴지통 보관 정책. 기본값은 "수정 가능 · 7일 보관".
 let canMutate = true;
@@ -210,6 +212,7 @@ let monthSeq = 0;
 let detailSeq = 0;
 try { state.version = localStorage.getItem(VER_STORE) || ""; } catch (_) {}
 try { state.project = localStorage.getItem(PROJECT_STORE) || ""; } catch (_) {}
+try { $("dlexcludeeditor").checked = localStorage.getItem(DL_EXCLUDE_EDITOR_STORE) === "1"; } catch (_) {}
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) =>
@@ -292,11 +295,12 @@ async function downloadFile(url, fallbackName) {
   } catch (err) { showError(err); }
   finally { if (objectUrl) URL.revokeObjectURL(objectUrl); }
 }
-// 월 일괄 내려받기는 현재 프로젝트 선택을 그대로 넘긴다(프로젝트 열람 키면 서버가 고정한다).
+// 월 일괄 내려받기는 현재 프로젝트 선택과 에디터 제외 옵션을 넘긴다(프로젝트 열람 키면 서버가 고정한다).
 function monthDownloadPath(suffix, format) {
   const p = new URLSearchParams();
   if (state.project) p.set("project", state.project);
   if (format) p.set("format", format);
+  if ($("dlexcludeeditor").checked) p.set("excludeEditor", "true");
   const qs = p.toString();
   return "/api/downloads/months/" + encodeURIComponent(state.month) + suffix + (qs ? "?" + qs : "");
 }
@@ -681,6 +685,9 @@ $("dnext").onclick = () => { state.offset = state.offset + LIMIT; loadDetail(); 
 $("dclose").onclick = () => { $("detail").hidden = true; state.session = null; };
 $("dcsv").onclick = () => state.session && downloadFile("/api/sessions/" + encodeURIComponent(state.session) + "/csv", state.session + ".csv");
 $("draw").onclick = () => state.session && downloadFile("/api/sessions/" + encodeURIComponent(state.session) + "/raw", state.session + ".jsonl.gz");
+$("dlexcludeeditor").onchange = () => {
+  try { localStorage.setItem(DL_EXCLUDE_EDITOR_STORE, $("dlexcludeeditor").checked ? "1" : "0"); } catch (_) {}
+};
 $("dlmonthcsv").onclick = () => state.month && downloadFile(monthDownloadPath(".csv"), "logkit-" + state.month + ".csv");
 $("dlmonthzipcsv").onclick = () => state.month && downloadFile(monthDownloadPath(".zip", "csv"), "logkit-" + state.month + "-csv.zip");
 $("dlmonthzipraw").onclick = () => state.month && downloadFile(monthDownloadPath(".zip", "raw"), "logkit-" + state.month + "-raw.zip");

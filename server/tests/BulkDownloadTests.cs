@@ -49,7 +49,7 @@ public sealed class BulkDownloadTests
         SaveEntries(store, sessionId, project, new[] { TempStore.Entry(marker) }, marker);
     }
 
-    private static void SaveEntries(CsvSessionStore store, string sessionId, string project, LogEntry[] entries, string marker)
+    private static void SaveEntries(CsvSessionStore store, string sessionId, string project, LogEntry[] entries, string marker, bool isEditor = false)
     {
         UploadBatch batch = new()
         {
@@ -59,8 +59,8 @@ public sealed class BulkDownloadTests
             EndedAtUtc = "2024-06-01T10:05:00.000Z",
             AppVersion = "1.0.0",
             UnityVersion = "2022.3.0f1",
-            Platform = "TestPlayer",
-            IsEditor = false,
+            Platform = isEditor ? "WindowsEditor" : "TestPlayer",
+            IsEditor = isEditor,
             EndedCleanly = true,
             Truncated = false,
             PartIndex = 0,
@@ -237,10 +237,61 @@ public sealed class BulkDownloadTests
         Assert.Equal(401, (await GetBytesAsync(server, $"/api/downloads/months/{Month}.csv", apiKey: null)).Status);
     }
 
+    /// <summary>excludeEditor=true면 에디터 세션을 ZIP과 통합 CSV에서 제외하고, 남은 세션이 없으면 404를 돌려준다.</summary>
+    [Fact]
+    public async Task MonthDownloads_ExcludeEditor_FiltersOutEditorSessions()
+    {
+        await using ServerProcess server = await ServerProcess.StartAsync();
+        ServerOptions options = new() { DataPath = server.DataPath };
+        CsvSessionStore store = new(options);
+        store.EnsureDirectories();
+
+        SaveEntries(store, AlphaOne, ServerProcess.ProjectAlpha, new[] { TempStore.Entry("player-row") }, "player-row", isEditor: false);
+        SaveEntries(store, AlphaTwo, ServerProcess.ProjectAlpha, new[] { TempStore.Entry("editor-row") }, "editor-row", isEditor: true);
+        SaveEntries(store, BetaOne, ServerProcess.ProjectBeta, new[] { TempStore.Entry("beta-editor-only") }, "beta-editor-only", isEditor: true);
+
+        StringBuilder summary = new();
+        summary.Append(SummaryHeader).Append("\r\n");
+        summary.Append(AlphaOne).Append(",2024-06-01 10:00:00,300.0,true,1,0,0,0,false,TestPlayer,1.0.0,").Append(ServerProcess.ProjectAlpha).Append("\r\n");
+        summary.Append(AlphaTwo).Append(",2024-06-02 10:00:00,300.0,true,1,0,0,0,true,WindowsEditor,1.0.0,").Append(ServerProcess.ProjectAlpha).Append("\r\n");
+        summary.Append(BetaOne).Append(",2024-06-03 10:00:00,300.0,true,1,0,0,0,true,WindowsEditor,1.0.0,").Append(ServerProcess.ProjectBeta).Append("\r\n");
+        Directory.CreateDirectory(Path.Combine(server.DataPath, "summary"));
+        File.WriteAllText(Path.Combine(server.DataPath, "summary", Month + ".csv"), summary.ToString(), TempStore.PlainUtf8);
+
+        BytesReply zip = await GetBytesAsync(server, $"/api/downloads/months/{Month}.zip?format=csv&excludeEditor=true", ServerProcess.AlphaReadKey);
+        Assert.Equal(200, zip.Status);
+        Assert.Contains("-noeditor.", zip.Disposition);
+        Dictionary<string, byte[]> entries = Unzip(zip.Body);
+        Assert.Equal(new[] { "_manifest.txt", AlphaOne + ".csv" }.OrderBy(x => x, StringComparer.Ordinal).ToArray(),
+            entries.Keys.OrderBy(x => x, StringComparer.Ordinal).ToArray());
+        string manifest = Encoding.UTF8.GetString(entries["_manifest.txt"]);
+        Assert.Contains("excludeEditor=true", manifest);
+        Assert.Contains("sessions=1", manifest);
+
+        BytesReply csv = await GetBytesAsync(server, $"/api/downloads/months/{Month}.csv?excludeEditor=true", ServerProcess.AlphaReadKey);
+        Assert.Equal(200, csv.Status);
+        Assert.Contains("-noeditor.csv", csv.Disposition);
+        string csvText = Encoding.UTF8.GetString(csv.Body).TrimStart('\ufeff');
+        Assert.Contains("player-row", csvText);
+        Assert.DoesNotContain("editor-row", csvText);
+        Assert.DoesNotContain(AlphaTwo, csvText);
+
+        // 기본값(미지정)은 에디터 세션도 포함한다.
+        BytesReply fullCsv = await GetBytesAsync(server, $"/api/downloads/months/{Month}.csv", ServerProcess.AlphaReadKey);
+        Assert.Equal(200, fullCsv.Status);
+        Assert.Contains("editor-row", Encoding.UTF8.GetString(fullCsv.Body));
+
+        // 에디터 세션만 있는 프로젝트에서 excludeEditor=true면 404.
+        BytesReply emptyBeta = await GetBytesAsync(server, $"/api/downloads/months/{Month}.csv?project={ServerProcess.ProjectBeta}&excludeEditor=true", ServerProcess.AdminKey);
+        Assert.Equal(404, emptyBeta.Status);
+    }
+
     /// <summary>대시보드에 월 일괄 다운로드 버튼이 있고 세션 다운로드가 downloadFile로 연결된다.</summary>
     [Fact]
     public void DashboardHtml_HasMonthBulkDownloadButtons()
     {
+        Assert.Contains("id=\"dlexcludeeditor\"", DashboardPage.Html);
+        Assert.Contains("excludeEditor", DashboardPage.Html);
         Assert.Contains("id=\"dlmonthcsv\"", DashboardPage.Html);
         Assert.Contains("id=\"dlmonthzipcsv\"", DashboardPage.Html);
         Assert.Contains("id=\"dlmonthzipraw\"", DashboardPage.Html);

@@ -72,8 +72,8 @@ dotnet run        # http://0.0.0.0:5000 에서 대기
 | `DELETE /api/trash/{id}` | 필요 | 200 JSON | 휴지통 세션 영구 삭제(없으면 404) |
 | `DELETE /api/trash` | 필요 | 200 JSON | 휴지통 비우기 |
 | `GET /api/summary/{yyyy-MM}.csv` | 필요 | 200 `text/csv` | 월별 요약 CSV 다운로드(없거나 형식이 틀리면 404) |
-| `GET /api/downloads/months/{yyyy-MM}.csv?project=` | 필요 | 200 `text/csv` | 월 전체 세션 CSV를 `session_id` 열을 붙여 하나로 합친 통합 CSV 다운로드(받을 파일이 없으면 404). 프로젝트 열람 키면 그 프로젝트로 고정됨 |
-| `GET /api/downloads/months/{yyyy-MM}.zip?format=csv\|raw&project=` | 필요 | 200 `application/zip` | 월 전체 로그 일괄 다운로드. `format=csv`(기본)는 세션별 CSV, `format=raw`는 세션별 원문 gzip 파트를 ZIP에 담음(맨 앞에 `_manifest.txt` 포함, 받을 파일이 없으면 404) |
+| `GET /api/downloads/months/{yyyy-MM}.csv?project=&excludeEditor=true` | 필요 | 200 `text/csv` | 월 전체 세션 CSV를 `session_id` 열을 붙여 하나로 합친 통합 CSV 다운로드(`excludeEditor=true`면 에디터 세션 제외, 받을 파일이 없으면 404). 프로젝트 열람 키면 그 프로젝트로 고정됨 |
+| `GET /api/downloads/months/{yyyy-MM}.zip?format=csv\|raw&project=&excludeEditor=true` | 필요 | 200 `application/zip` | 월 전체 로그 일괄 다운로드. `format=csv`(기본)는 세션별 CSV, `format=raw`는 세션별 원문 gzip 파트를 ZIP에 담음(`excludeEditor=true`면 에디터 세션 제외, 맨 앞에 `_manifest.txt` 포함, 받을 파일이 없으면 404) |
 | `GET /dashboard` | 불필요 | 200 `text/html` | 브라우저 열람 대시보드. `/`는 `/dashboard`로 리디렉션 |
 | `GET /api/export/index` | 필요 | 200 JSON | 분석 서버용 세션 목록. 세션 ID와 마지막 변경 시각(updatedUtc, 통합 CSV·메타·지표 중 가장 늦은 시각) |
 | `GET /api/export/sessions/{id}/csv` | 필요 | 200 `text/csv` | 분석 서버용 세션 통합 CSV |
