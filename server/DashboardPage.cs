@@ -107,6 +107,9 @@ nav.pages b { color: var(--text); font-weight: 600; }
       <select id="project" style="min-width:120px" title="프로젝트"></select>
       <select id="month" style="min-width:170px"></select>
       <button id="refresh">새로고침</button>
+      <button id="dlmonthcsv">이 달 통합 CSV</button>
+      <button id="dlmonthzipcsv">이 달 전체 CSV ZIP</button>
+      <button id="dlmonthzipraw">이 달 전체 RAW ZIP</button>
       <span class="spacer"></span>
       <button id="trashtoggle">휴지통 <span id="trashcount" class="muted"></span></button>
       <button id="delmonth" class="danger">이 달 전체 삭제</button>
@@ -262,17 +265,40 @@ async function downloadFile(url, fallbackName) {
   try {
     const res = await fetch(url, { headers: { "X-Api-Key": getKey() } });
     if (!res.ok) throw new Error("다운로드 실패 — HTTP " + res.status);
+    const downloadName = fileNameFrom(res, fallbackName);
+    // 큰 일괄 다운로드는 브라우저 메모리에 통째로 올리지 않고 파일로 흘려 저장한다(Chromium 계열).
+    if (window.showSaveFilePicker && res.body) {
+      try {
+        const handle = await window.showSaveFilePicker({ suggestedName: downloadName });
+        const writable = await handle.createWritable();
+        await res.body.pipeTo(writable);
+        setStatus("다운로드 완료 — " + downloadName);
+        return;
+      } catch (err) {
+        if (err && err.name === "AbortError") { setStatus("다운로드 취소"); return; }
+        // 파일 선택 전에 실패했으면 아래 blob 방식이 본문을 그대로 받을 수 있다.
+        // 전송 도중 실패했으면 blob 시도도 실패로 끝나 오류가 표시된다.
+      }
+    }
     const blob = await res.blob();
     objectUrl = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = objectUrl;
-    a.download = fileNameFrom(res, fallbackName);
+    a.download = downloadName;
     document.body.appendChild(a);
     a.click();
     a.remove();
     setStatus("다운로드 시작 — " + a.download);
   } catch (err) { showError(err); }
   finally { if (objectUrl) URL.revokeObjectURL(objectUrl); }
+}
+// 월 일괄 내려받기는 현재 프로젝트 선택을 그대로 넘긴다(프로젝트 열람 키면 서버가 고정한다).
+function monthDownloadPath(suffix, format) {
+  const p = new URLSearchParams();
+  if (state.project) p.set("project", state.project);
+  if (format) p.set("format", format);
+  const qs = p.toString();
+  return "/api/downloads/months/" + encodeURIComponent(state.month) + suffix + (qs ? "?" + qs : "");
 }
 function num(n) { return Number(n || 0).toLocaleString(); }
 function fmtNum(n) {
@@ -653,8 +679,11 @@ for (const l of ["Info", "Warning", "Error", "Assert", "Exception"]) $("lv-" + l
 $("dprev").onclick = () => { state.offset = Math.max(0, state.offset - LIMIT); loadDetail(); };
 $("dnext").onclick = () => { state.offset = state.offset + LIMIT; loadDetail(); };
 $("dclose").onclick = () => { $("detail").hidden = true; state.session = null; };
-$("dcsv").onclick = () => state.session && download("/api/sessions/" + encodeURIComponent(state.session) + "/csv");
-$("draw").onclick = () => state.session && download("/api/sessions/" + encodeURIComponent(state.session) + "/raw");
+$("dcsv").onclick = () => state.session && downloadFile("/api/sessions/" + encodeURIComponent(state.session) + "/csv", state.session + ".csv");
+$("draw").onclick = () => state.session && downloadFile("/api/sessions/" + encodeURIComponent(state.session) + "/raw", state.session + ".jsonl.gz");
+$("dlmonthcsv").onclick = () => state.month && downloadFile(monthDownloadPath(".csv"), "logkit-" + state.month + ".csv");
+$("dlmonthzipcsv").onclick = () => state.month && downloadFile(monthDownloadPath(".zip", "csv"), "logkit-" + state.month + "-csv.zip");
+$("dlmonthzipraw").onclick = () => state.month && downloadFile(monthDownloadPath(".zip", "raw"), "logkit-" + state.month + "-raw.zip");
 $("ddel").onclick = async () => {
   const id = state.session;
   if (!id || !confirm("세션 " + id + " 을 휴지통으로 옮깁니다. 휴지통에서 7일 안에 복원할 수 있습니다. 계속할까요?")) return;

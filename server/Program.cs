@@ -110,6 +110,7 @@ public static class Program
         app.MapDelete("/api/trash", (SessionTrash trash) => Results.Json(new { purged = trash.WithLock(trash.PurgeAll) }, _jsonOptions));
         app.MapGet("/api/summary/{month}.csv", HandleSummary);
         ExportEndpoints.Map(app);
+        BulkDownloadEndpoints.Map(app);
 
         PrepareStorage(options, app.Services.GetRequiredService<CsvSessionStore>(), app.Logger);
 

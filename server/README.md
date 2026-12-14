@@ -72,6 +72,8 @@ dotnet run        # http://0.0.0.0:5000 에서 대기
 | `DELETE /api/trash/{id}` | 필요 | 200 JSON | 휴지통 세션 영구 삭제(없으면 404) |
 | `DELETE /api/trash` | 필요 | 200 JSON | 휴지통 비우기 |
 | `GET /api/summary/{yyyy-MM}.csv` | 필요 | 200 `text/csv` | 월별 요약 CSV 다운로드(없거나 형식이 틀리면 404) |
+| `GET /api/downloads/months/{yyyy-MM}.csv?project=` | 필요 | 200 `text/csv` | 월 전체 세션 CSV를 `session_id` 열을 붙여 하나로 합친 통합 CSV 다운로드(받을 파일이 없으면 404). 프로젝트 열람 키면 그 프로젝트로 고정됨 |
+| `GET /api/downloads/months/{yyyy-MM}.zip?format=csv\|raw&project=` | 필요 | 200 `application/zip` | 월 전체 로그 일괄 다운로드. `format=csv`(기본)는 세션별 CSV, `format=raw`는 세션별 원문 gzip 파트를 ZIP에 담음(맨 앞에 `_manifest.txt` 포함, 받을 파일이 없으면 404) |
 | `GET /dashboard` | 불필요 | 200 `text/html` | 브라우저 열람 대시보드. `/`는 `/dashboard`로 리디렉션 |
 | `GET /api/export/index` | 필요 | 200 JSON | 분석 서버용 세션 목록. 세션 ID와 마지막 변경 시각(updatedUtc, 통합 CSV·메타·지표 중 가장 늦은 시각) |
 | `GET /api/export/sessions/{id}/csv` | 필요 | 200 `text/csv` | 분석 서버용 세션 통합 CSV |
@@ -110,7 +112,7 @@ curl -H "X-Api-Key: $LOGKIT_READ_KEY" http://localhost:5000/api/summary/2026-10.
 - **세션 목록**: 최신순/오류순/로그 많은순 정렬, ID·플랫폼·버전 검색, 문제 세션만 보기. 행을 클릭하면 상세가 열린다.
 - **세션 상세**: 레벨(Info~Exception) 체크박스, 카테고리·씬·텍스트 필터, 500건 단위 페이지 이동. 항목 행을 클릭하면 메시지 전문·dataJson(정렬됨)·스택트레이스가 펼쳐진다. 하단에 플레이 지표 표와 파생 지표(명중률 등)가 나온다.
 - **월 지표**: 세션 목록 위에 그 달 전체 지표 합계와 파생 지표(공격 명중률 등)가 표시된다(`/api/metrics`).
-- **내려받기/삭제**: 세션 CSV·raw gzip 내려받기, 세션 삭제, 월 전체 삭제(월 키 입력 확인). 삭제한 세션은 휴지통으로 가며
+- **내려받기/삭제**: 세션 CSV·raw gzip 내려받기, 월 전체 통합 CSV·CSV ZIP·RAW ZIP 일괄 내려받기, 세션 삭제, 월 전체 삭제(월 키 입력 확인). 삭제한 세션은 휴지통으로 가며
   휴지통 버튼에서 복원·영구 삭제·비우기를 한다. 휴지통 항목은 7일(TrashRetentionDays) 뒤 자동으로 영구 삭제된다.
 
 ## 대시보드가 없어도 되는 이유
