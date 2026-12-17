@@ -1038,16 +1038,46 @@ public static class LogKitContractDriver
             Contains(endJson, "\"duration_sec\":123.5") && Contains(endJson, "\"StompCount\":{\"count\":10,\"sum\":250,\"avg\":25}"),
             Shorten(endJson));
 
-        // GameLogger.ActiveBackend in Editor must remain LogKit, and Track/SetTelemetryEnabled must be callable without throwing.
+        // Strict Opt-in consent lifecycle + Editor stays on LogKit regardless of telemetry consent.
+        bool hadDecision = GameLogger.HasConsentDecision;
         bool prevTel = GameLogger.IsTelemetryEnabled;
-        GameLogger.SetTelemetryEnabled(false);
-        bool afterDisable = GameLogger.IsTelemetryEnabled;
-        GameLogger.SetTelemetryEnabled(prevTel);
-        GameLogger.Track("contract_test_event", new BoundsWireShape { scene = "Main" });
-        GameLogger.TrackJson("contract_test_json", "{\"ok\":true}");
-        Record("posthog.editorStaysOnLogKitAndOptOutWorks",
-            GameLogger.ActiveBackend == TelemetryBackend.LogKit && !afterDisable && GameLogger.IsTelemetryEnabled == prevTel,
-            "backend=" + GameLogger.ActiveBackend + " afterDisable=" + afterDisable);
+        try
+        {
+            GameLogger.ResetConsent();
+            bool undecidedDefault = !GameLogger.HasConsentDecision && !GameLogger.IsTelemetryEnabled
+                && !PlayerPrefs.HasKey("LogKit.AnonymousId");
+            GameLogger.ConfigurePostHog(requireConsent: false);
+            bool optOutModeDefault = !GameLogger.HasConsentDecision && GameLogger.IsTelemetryEnabled;
+            GameLogger.ConfigurePostHog(requireConsent: true);
+            Record("posthog.consentDefaultsToUndecidedAndDisabled",
+                undecidedDefault && optOutModeDefault && !GameLogger.IsTelemetryEnabled,
+                "undecidedDefault=" + undecidedDefault + " optOutModeDefault=" + optOutModeDefault);
+
+            GameLogger.SetTelemetryEnabled(true);
+            bool optedIn = GameLogger.HasConsentDecision && GameLogger.IsTelemetryEnabled;
+            PlayerPrefs.SetString("LogKit.AnonymousId", "contract-anon-id");
+            GameLogger.SetTelemetryEnabled(false);
+            bool optedOut = GameLogger.HasConsentDecision && !GameLogger.IsTelemetryEnabled
+                && !PlayerPrefs.HasKey("LogKit.AnonymousId");
+            Record("posthog.optInAndOptOutDeleteAnonymousId",
+                optedIn && optedOut,
+                "optedIn=" + optedIn + " optedOut=" + optedOut);
+
+            GameLogger.SetTelemetryEnabled(true);
+            GameLogger.Track("contract_test_event", new BoundsWireShape { scene = "Main" });
+            GameLogger.TrackJson("contract_test_json", "{\"ok\":true}");
+            Record("posthog.editorStaysOnLogKitAndOptOutWorks",
+                GameLogger.ActiveBackend == TelemetryBackend.LogKit && optedOut && GameLogger.IsTelemetryEnabled,
+                "backend=" + GameLogger.ActiveBackend + " optedOut=" + optedOut);
+        }
+        finally
+        {
+            GameLogger.ConfigurePostHog(requireConsent: true);
+            if (hadDecision)
+                GameLogger.SetTelemetryEnabled(prevTel);
+            else
+                GameLogger.ResetConsent();
+        }
     }
 
     private static Exception SeedRemoteBuild(object step, MethodInfo preprocess, object buildReport, string urlVariable, string keyVariable, string url)

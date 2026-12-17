@@ -40,7 +40,7 @@ public sealed class UnityContractTests
     private const string ProbeFile = "BuildFailureProbe.cs";
 
     /// <summary>드라이버가 항목을 하나도 실행하지 않고 끝나는 사고를 잡기 위한 최소 검사 수.</summary>
-    private const int MinimumDriverChecks = 76;
+    private const int MinimumDriverChecks = 78;
 
     private const int DefaultTimeoutSeconds = 1500;
 
@@ -303,10 +303,21 @@ public sealed class UnityContractTests
         Assert.Contains("public static void TrackJson(", logger, StringComparison.Ordinal);
         Assert.Contains("public static void ConfigurePostHog(", logger, StringComparison.Ordinal);
         Assert.Contains("public static void SetTelemetryEnabled(", logger, StringComparison.Ordinal);
+        Assert.Contains("public static bool HasConsentDecision", logger, StringComparison.Ordinal);
+        Assert.Contains("public static void ResetConsent()", logger, StringComparison.Ordinal);
+        Assert.Contains("private bool _requireConsentInRelease = true;", logger, StringComparison.Ordinal);
+        Assert.Contains("PlayerPrefs.DeleteKey(ANONYMOUS_ID_PREF_KEY);", logger, StringComparison.Ordinal);
+        Assert.Contains("TryActivatePostHogAfterConsent", logger, StringComparison.Ordinal);
+
+        string privacyTemplate = Read("docs/PRIVACY_POLICY_TEMPLATE.md");
+        Assert.Contains("PostHog", privacyTemplate, StringComparison.Ordinal);
+        Assert.Contains("Discard client IP", privacyTemplate, StringComparison.Ordinal);
+        Assert.Contains("SetTelemetryEnabled", privacyTemplate, StringComparison.Ordinal);
 
         foreach (string token in ProductionStrings())
         {
             Assert.DoesNotContain(token, posthog, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(token, privacyTemplate, StringComparison.OrdinalIgnoreCase);
         }
     }
 

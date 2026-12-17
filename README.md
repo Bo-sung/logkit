@@ -34,10 +34,10 @@ Count/Measure로 모은 플레이 지표(성공 횟수 등)는 배치와 함께 
 Package Manager → `Add package from git URL`:
 
 ```
-https://github.com/Bo-sung/logkit.git?path=package#v0.8.0
+https://github.com/Bo-sung/logkit.git?path=package#v0.8.1
 ```
 
-- `#v0.8.0` 태그로 버전 고정을 권장한다. 최신이면 태그 부분을 생략한다.
+- `#v0.8.1` 태그로 버전 고정을 권장한다. 최신이면 태그 부분을 생략한다.
 - 오프라인 프로젝트는 `package/` 폴더를 대상 프로젝트의 `Packages/` 아래에 통째로 복사해도 된다(embedded package).
 
 ### 사용법
@@ -59,9 +59,20 @@ GameLogger.Measure("RunDuration", 5); // 값 기록(횟수 + 합계 → 평균 �
 GameLogger.Track("run_end", new MyRunSummary { gold = 1200, column = 4 });
 GameLogger.TrackJson("rebirth", "{\"tier\":2,\"total_gold\":54000}");
 
-// 게임 설정 화면용 텔레메트리 동의(Opt-out) 토글
+// 첫 실행 동의 팝업 (릴리스 빌드는 기본 Opt-in: 동의 전 0바이트 전송, 익명 ID도 미생성)
+if (!GameLogger.HasConsentDecision)
+{
+    ShowTelemetryConsentPopup(
+        onAgree: () => GameLogger.SetTelemetryEnabled(true),   // 즉시 PostHog 시작 + session_start 전송
+        onDecline: () => GameLogger.SetTelemetryEnabled(false) // 거부 저장 + 로컬 익명 ID 삭제
+    );
+}
+
+// 게임 설정 화면용 텔레메트리 토글 (언제든 철회 가능, false 시 익명 ID 즉시 삭제)
 GameLogger.SetTelemetryEnabled(false);
 ```
+
+- 스팀 출시용 영문·한글 개인정보처리방침 템플릿과 첫 실행 동의 팝업 문구, PostHog 대시보드 `Discard client IP data` 체크리스트는 [`docs/PRIVACY_POLICY_TEMPLATE.md`](docs/PRIVACY_POLICY_TEMPLATE.md)에 준비되어 있다.
 
 ### 개발(LogKit) vs 릴리스(PostHog) 자동 분리
 
@@ -80,6 +91,7 @@ GameLogger.SetTelemetryEnabled(false);
 | Release Backend | `PostHog` | 릴리스 빌드 전송 대상 (`PostHog` \| `Disabled` \| `LogKit`). `PostHog` 선택 시 API 키가 비어 있으면 안전하게 비활성화된다 |
 | PostHog Host | `https://us.i.posthog.com` | PostHog 수집 호스트 (EU 클라우드는 `https://eu.i.posthog.com`) |
 | PostHog Api Key | (비움) | PostHog Project API Key (`phc_...`). 빌드 환경변수 `LOGKIT_POSTHOG_API_KEY` 또는 `GameLogger.ConfigurePostHog(...)`로 주입 |
+| Require Consent In Release | true | 릴리스 빌드 엄격 Opt-in 모드. `true`(기본)이면 `GameLogger.SetTelemetryEnabled(true)` 호출 전까지 0바이트 전송·익명 ID 미생성. `false`로 바꾸면 설정 화면 Opt-out 모드로 동작 |
 | Capture Release Exceptions | true | 릴리스 빌드에서 Unity `Error`/`Exception`을 중복 제거·PII 마스킹 후 PostHog `$exception`으로 전송 |
 | Capture Unity Logs | true | 개발/에디터 빌드에서 `Debug.Log` 계열 자동 캡처 |
 | Flush Interval Seconds | 5 | 큐 → 로컬 파일 기록 주기 |

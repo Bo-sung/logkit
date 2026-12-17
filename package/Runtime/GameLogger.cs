@@ -53,6 +53,7 @@ namespace LogKit
         [SerializeField] private TelemetryBackend _releaseBackend = TelemetryBackend.PostHog;
         [SerializeField] private string _posthogHost = PostHogClient.DefaultHost;
         [SerializeField] private string _posthogApiKey = string.Empty;
+        [SerializeField] private bool _requireConsentInRelease = true;
         [SerializeField] private bool _captureReleaseExceptions = true;
         [SerializeField] private int _maxReleaseEventsPerSession = PostHogClient.DefaultMaxEventsPerSession;
         [SerializeField] private int _maxReleaseExceptionsPerSession = PostHogClient.DefaultMaxExceptionsPerSession;
@@ -98,6 +99,7 @@ namespace LogKit
             public TelemetryBackend? ReleaseBackend;
             public string PostHogHost;
             public string PostHogApiKey;
+            public bool? RequireConsentInRelease;
             public bool? CaptureReleaseExceptions;
             public int? MaxReleaseEventsPerSession;
             public int? MaxReleaseExceptionsPerSession;
@@ -109,7 +111,7 @@ namespace LogKit
         private readonly ConcurrentDictionary<string, MetricAccumulator> _metrics = new ConcurrentDictionary<string, MetricAccumulator>(StringComparer.Ordinal);
         private volatile LogUploader _uploader;
         private volatile PostHogClient _postHogClient;
-        private TelemetryBackend _activeBackend = TelemetryBackend.LogKit;
+        private volatile TelemetryBackend _activeBackend = TelemetryBackend.LogKit;
         private bool _releaseBackendExplicit;
         private DateTime _sessionStartTimeUtc;
         // 여러 출처를 조합할 때 진단 창은 실제로 사용한 값 중 가장 우선순위가 높은 출처를 표시한다.
@@ -200,32 +202,74 @@ namespace LogKit
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
                 return TelemetryBackend.LogKit;
 #else
-                return TelemetryBackend.PostHog;
+                return IsTelemetryEnabled ? TelemetryBackend.PostHog : TelemetryBackend.Disabled;
 #endif
             }
         }
 
-        /// <summary>유저 텔레메트리 동의 여부(기본 true). 게임 설정 화면에서 Opt-out 토글로 사용한다.</summary>
-        public static bool IsTelemetryEnabled
+        /// <summary>유저가 릴리스 텔레메트리 동의/거부를 이미 선택했는지 여부. 첫 실행 팝업 표시 판단에 사용한다.</summary>
+        public static bool HasConsentDecision
         {
             get
             {
                 if (_telemetryEnabledOverride.HasValue)
-                    return _telemetryEnabledOverride.Value;
+                    return true;
                 try
                 {
-                    return PlayerPrefs.GetInt(TELEMETRY_PREF_KEY, 1) != 0;
+                    return PlayerPrefs.HasKey(TELEMETRY_PREF_KEY);
                 }
                 catch
                 {
-                    return true;
+                    return false;
                 }
             }
         }
 
         /// <summary>
-        /// 릴리스 빌드 텔레메트리(PostHog) 전송 허용 여부를 설정하고 PlayerPrefs에 저장한다.
-        /// false로 바꾸면 실행 중인 PostHog 전송을 즉시 멈춘다.
+        /// 유저 텔레메트리 동의 여부.
+        /// RequireConsentInRelease=true(기본값)일 때 미선택 상태(HasConsentDecision=false)는 false를 반환한다(사전 동의 전 0바이트 전송).
+        /// </summary>
+        public static bool IsTelemetryEnabled
+        {
+            get
+            {
+                GameLogger logger = _instance;
+                bool requireConsent;
+                if (!ReferenceEquals(logger, null))
+                {
+                    requireConsent = logger._requireConsentInRelease;
+                }
+                else
+                {
+                    lock (_configLock)
+                    {
+                        requireConsent = _overrides?.RequireConsentInRelease ?? true;
+                    }
+                }
+                return ReadTelemetryEnabled(requireConsent);
+            }
+        }
+
+        private static bool ReadTelemetryEnabled(bool requireConsent)
+        {
+            if (_telemetryEnabledOverride.HasValue)
+                return _telemetryEnabledOverride.Value;
+            try
+            {
+                if (!PlayerPrefs.HasKey(TELEMETRY_PREF_KEY))
+                    return !requireConsent;
+                return PlayerPrefs.GetInt(TELEMETRY_PREF_KEY, 0) != 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 릴리스 빌드 텔레메트리(PostHog) 동의 여부를 저장하고 즉시 반영한다.
+        /// - false: 실행 중인 PostHog 전송을 즉시 중단하고 로컬 익명 ID(LogKit.AnonymousId)를 삭제한다.
+        /// - true: 릴리스 빌드에서 동의 대기로 비활성 상태였다면 즉시 PostHog 전송을 시작하고 session_start를 기록한다.
         /// </summary>
         public static void SetTelemetryEnabled(bool enabled)
         {
@@ -233,6 +277,8 @@ namespace LogKit
             try
             {
                 PlayerPrefs.SetInt(TELEMETRY_PREF_KEY, enabled ? 1 : 0);
+                if (!enabled)
+                    PlayerPrefs.DeleteKey(ANONYMOUS_ID_PREF_KEY);
                 PlayerPrefs.Save();
             }
             catch
@@ -240,16 +286,57 @@ namespace LogKit
                 // PlayerPrefs 저장 불가 환경(테스트 등)에서는 메모리 상태만 유지한다.
             }
 
+            GameLogger logger = _instance;
+            if (ReferenceEquals(logger, null) || logger._quitFlushTriggered)
+                return;
+
             if (!enabled)
             {
-                GameLogger logger = _instance;
-                if (!ReferenceEquals(logger, null) && logger._activeBackend == TelemetryBackend.PostHog)
+                if (logger._activeBackend == TelemetryBackend.PostHog)
                 {
-                    PostHogClient client = logger._postHogClient;
-                    logger._postHogClient = null;
-                    logger._activeBackend = TelemetryBackend.Disabled;
+                    PostHogClient client;
+                    lock (logger._stateLock)
+                    {
+                        logger._activeBackend = TelemetryBackend.Disabled;
+                        client = logger._postHogClient;
+                        logger._postHogClient = null;
+                    }
                     client?.StopAndFlush(0);
                 }
+                return;
+            }
+
+#if !UNITY_EDITOR && !DEVELOPMENT_BUILD
+            logger.TryActivatePostHogAfterConsent();
+#endif
+        }
+
+        /// <summary>저장된 동의 선택과 익명 ID를 초기화한다(첫 실행 동의 팝업 QA 테스트용).</summary>
+        public static void ResetConsent()
+        {
+            _telemetryEnabledOverride = null;
+            try
+            {
+                PlayerPrefs.DeleteKey(TELEMETRY_PREF_KEY);
+                PlayerPrefs.DeleteKey(ANONYMOUS_ID_PREF_KEY);
+                PlayerPrefs.Save();
+            }
+            catch
+            {
+                // PlayerPrefs 접근 불가 환경은 무시한다.
+            }
+
+            GameLogger logger = _instance;
+            if (!ReferenceEquals(logger, null) && logger._activeBackend == TelemetryBackend.PostHog)
+            {
+                PostHogClient client;
+                lock (logger._stateLock)
+                {
+                    client = logger._postHogClient;
+                    logger._postHogClient = null;
+                    logger._activeBackend = TelemetryBackend.Disabled;
+                }
+                client?.StopAndFlush(0);
             }
         }
 
@@ -263,14 +350,15 @@ namespace LogKit
             bool? captureExceptions = null,
             int? maxEventsPerSession = null,
             int? maxExceptionsPerSession = null,
-            TelemetryBackend? releaseBackend = null)
+            TelemetryBackend? releaseBackend = null,
+            bool? requireConsent = null)
         {
             lock (_configLock)
             {
                 GameLogger logger = _instance;
                 if (!ReferenceEquals(logger, null))
                 {
-                    logger.ApplyPostHogValues(apiKey, host, captureExceptions, maxEventsPerSession, maxExceptionsPerSession, releaseBackend);
+                    logger.ApplyPostHogValues(apiKey, host, captureExceptions, maxEventsPerSession, maxExceptionsPerSession, releaseBackend, requireConsent);
                     return;
                 }
                 if (_overrides == null)
@@ -281,7 +369,20 @@ namespace LogKit
                 if (maxEventsPerSession.HasValue) _overrides.MaxReleaseEventsPerSession = maxEventsPerSession;
                 if (maxExceptionsPerSession.HasValue) _overrides.MaxReleaseExceptionsPerSession = maxExceptionsPerSession;
                 if (releaseBackend.HasValue) _overrides.ReleaseBackend = releaseBackend;
+                if (requireConsent.HasValue) _overrides.RequireConsentInRelease = requireConsent;
             }
+        }
+
+        // v0.8.0 6인자 서명 호환 오버로드.
+        public static void ConfigurePostHog(
+            string apiKey,
+            string host,
+            bool? captureExceptions,
+            int? maxEventsPerSession,
+            int? maxExceptionsPerSession,
+            TelemetryBackend? releaseBackend)
+        {
+            ConfigurePostHog(apiKey, host, captureExceptions, maxEventsPerSession, maxExceptionsPerSession, releaseBackend, null);
         }
 
         /// <summary>
@@ -386,7 +487,8 @@ namespace LogKit
             bool? captureExceptions,
             int? maxEventsPerSession,
             int? maxExceptionsPerSession,
-            TelemetryBackend? releaseBackend)
+            TelemetryBackend? releaseBackend,
+            bool? requireConsent)
         {
             if (apiKey != null) _posthogApiKey = apiKey;
             if (host != null) _posthogHost = host;
@@ -398,6 +500,7 @@ namespace LogKit
                 _releaseBackend = releaseBackend.Value;
                 _releaseBackendExplicit = true;
             }
+            if (requireConsent.HasValue) _requireConsentInRelease = requireConsent.Value;
         }
 
         /// <summary>현재 필드 값으로 전송기를 다시 만든다. 설정 변경 후 호출한다.</summary>
@@ -464,7 +567,7 @@ namespace LogKit
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
             return TelemetryBackend.LogKit;
 #else
-            if (!IsTelemetryEnabled)
+            if (!ReadTelemetryEnabled(_requireConsentInRelease))
                 return TelemetryBackend.Disabled;
             if (_releaseBackend == TelemetryBackend.Disabled)
                 return TelemetryBackend.Disabled;
@@ -477,6 +580,38 @@ namespace LogKit
             return TelemetryBackend.LogKit;
 #endif
         }
+
+#if !UNITY_EDITOR && !DEVELOPMENT_BUILD
+        private void TryActivatePostHogAfterConsent()
+        {
+            lock (_stateLock)
+            {
+                if (!_bootstrapped || _quitFlushTriggered || _activeBackend != TelemetryBackend.Disabled)
+                    return;
+                if (_releaseBackend != TelemetryBackend.PostHog || string.IsNullOrWhiteSpace(_posthogApiKey))
+                    return;
+
+                _sessionStartTimeUtc = DateTime.UtcNow;
+                string distinctId = GetOrCreateAnonymousId();
+                PostHogClient client = new PostHogClient(
+                    _posthogHost,
+                    _posthogApiKey,
+                    distinctId,
+                    _sessionId,
+                    _sessionHeader.appVersion,
+                    _sessionHeader.unityVersion,
+                    _sessionHeader.platform,
+                    _requestTimeoutSeconds,
+                    _maxReleaseEventsPerSession,
+                    _maxReleaseExceptionsPerSession,
+                    RecordUpload);
+                _postHogClient = client;
+                _activeBackend = TelemetryBackend.PostHog;
+                client.EnqueueSessionStart(_currentSceneName);
+                client.Start();
+            }
+        }
+#endif
 
         private void ApplyFallback(string url, string key, ConfigSource source)
         {
@@ -518,7 +653,8 @@ namespace LogKit
                 overrides.UploadOnQuit, overrides.RetryPendingOnStartup, overrides.RequestTimeoutSeconds,
                 overrides.UploadIntervalSeconds, overrides.FlushOnPause);
             ApplyPostHogValues(overrides.PostHogApiKey, overrides.PostHogHost, overrides.CaptureReleaseExceptions,
-                overrides.MaxReleaseEventsPerSession, overrides.MaxReleaseExceptionsPerSession, overrides.ReleaseBackend);
+                overrides.MaxReleaseEventsPerSession, overrides.MaxReleaseExceptionsPerSession, overrides.ReleaseBackend,
+                overrides.RequireConsentInRelease);
         }
 
         /// <summary>
