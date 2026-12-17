@@ -16,6 +16,9 @@ namespace LogKit
 
         public string serverUrl;
         public string uploadKey;
+        public string releaseBackend;
+        public string posthogHost;
+        public string posthogApiKey;
 
         /// <summary>
         /// Resources에서 설정을 읽는다. 없거나 읽을 수 없으면 null을 반환한다.

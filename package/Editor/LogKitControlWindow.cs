@@ -22,9 +22,11 @@ namespace LogKit.EditorTools
 
         [SerializeField] private string _serverUrl = string.Empty;
         [SerializeField] private bool _uploadInEditor = true;
+        [SerializeField] private string _posthogHost = PostHogClient.DefaultHost;
 
         // 키와 붙여넣은 인계 원문은 직렬화하지 않아 윈도우 레이아웃·에디터 저장소에 남기지 않는다.
         private string _apiKey = string.Empty;
+        private string _posthogApiKey = string.Empty;
         private string _handoffText = string.Empty;
 
         private bool _handoffFoldout;
@@ -115,12 +117,16 @@ namespace LogKit.EditorTools
                 _serverUrl = config.serverUrl ?? string.Empty;
                 _apiKey = config.apiKey ?? string.Empty;
                 _uploadInEditor = config.uploadInEditor;
+                _posthogHost = string.IsNullOrWhiteSpace(config.posthogHost) ? PostHogClient.DefaultHost : config.posthogHost;
+                _posthogApiKey = config.posthogApiKey ?? string.Empty;
             }
             else
             {
                 _serverUrl = string.Empty;
                 _apiKey = string.Empty;
                 _uploadInEditor = true;
+                _posthogHost = PostHogClient.DefaultHost;
+                _posthogApiKey = string.Empty;
             }
 
             if (quiet)
@@ -149,6 +155,16 @@ namespace LogKit.EditorTools
             {
                 EditorGUILayout.HelpBox("서버 URL은 http:// 또는 https://로 시작하는 절대 주소여야 합니다. 비어 있으면 코드 기본값을 그대로 씁니다.", MessageType.Warning);
             }
+
+            EditorGUILayout.Space();
+            EditorGUILayout.LabelField("릴리스 빌드 (PostHog)", EditorStyles.boldLabel);
+            _posthogHost = EditorGUILayout.TextField(new GUIContent("PostHog 호스트", "기본 https://us.i.posthog.com (EU 클라우드는 https://eu.i.posthog.com)."), _posthogHost);
+            DrawPostHogKeyField();
+            if (!string.IsNullOrWhiteSpace(_posthogApiKey) && !_posthogApiKey.Trim().StartsWith("phc_", StringComparison.Ordinal))
+            {
+                EditorGUILayout.HelpBox("PostHog Project API 키는 'phc_'로 시작해야 합니다(Personal API Key phx_ 사용 금지).", MessageType.Warning);
+            }
+            EditorGUILayout.HelpBox("릴리스 빌드 시 CI 환경변수(LOGKIT_POSTHOG_API_KEY)가 없으면 여기에 저장된 PostHog 설정이 자동 주입됩니다.", MessageType.None);
 
             EditorGUILayout.Space();
             EditorGUILayout.BeginHorizontal();
@@ -217,6 +233,15 @@ namespace LogKit.EditorTools
             EditorGUILayout.EndHorizontal();
         }
 
+        private void DrawPostHogKeyField()
+        {
+            EditorGUILayout.BeginHorizontal();
+            _posthogApiKey = EditorGUILayout.PasswordField(new GUIContent("PostHog API 키", "릴리스 빌드용 PostHog Project API 키(phc_...). 원문은 화면이나 로그에 출력하지 않습니다."), _posthogApiKey);
+            bool set = !string.IsNullOrWhiteSpace(_posthogApiKey);
+            DrawBadge(set ? "설정됨" : "비어 있음", set);
+            EditorGUILayout.EndHorizontal();
+        }
+
         /// <summary>설정이 저장됐는지 비어 있는지 알려주는 작은 색 배지. 키 값 자체는 보여주지 않는다.</summary>
         private void DrawBadge(string label, bool ok)
         {
@@ -252,6 +277,8 @@ namespace LogKit.EditorTools
                     serverUrl = (_serverUrl ?? string.Empty).Trim(),
                     apiKey = _apiKey ?? string.Empty,
                     uploadInEditor = _uploadInEditor,
+                    posthogHost = string.IsNullOrWhiteSpace(_posthogHost) ? PostHogClient.DefaultHost : _posthogHost.Trim(),
+                    posthogApiKey = (_posthogApiKey ?? string.Empty).Trim(),
                 });
             }
             catch (Exception e)
@@ -279,6 +306,8 @@ namespace LogKit.EditorTools
 
             _serverUrl = string.Empty;
             _apiKey = string.Empty;
+            _posthogHost = PostHogClient.DefaultHost;
+            _posthogApiKey = string.Empty;
             _handoffText = string.Empty;
             _uploadInEditor = true;
             Say("로컬 설정 파일을 삭제하고 입력 값을 기본값으로 되돌렸습니다.", MessageType.Info);
@@ -334,6 +363,8 @@ namespace LogKit.EditorTools
                         serverUrl = _serverUrl ?? string.Empty,
                         apiKey = _apiKey ?? string.Empty,
                         uploadInEditor = _uploadInEditor,
+                        posthogHost = string.IsNullOrWhiteSpace(_posthogHost) ? PostHogClient.DefaultHost : _posthogHost.Trim(),
+                        posthogApiKey = (_posthogApiKey ?? string.Empty).Trim(),
                     });
                 }
 

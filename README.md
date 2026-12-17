@@ -34,10 +34,10 @@ Count/Measure로 모은 플레이 지표(성공 횟수 등)는 배치와 함께 
 Package Manager → `Add package from git URL`:
 
 ```
-https://github.com/Bo-sung/logkit.git?path=package#v0.7.0
+https://github.com/Bo-sung/logkit.git?path=package#v0.8.0
 ```
 
-- `#v0.7.0` 태그로 버전 고정을 권장한다. 최신이면 태그 부분을 생략한다.
+- `#v0.8.0` 태그로 버전 고정을 권장한다. 최신이면 태그 부분을 생략한다.
 - 오프라인 프로젝트는 `package/` 폴더를 대상 프로젝트의 `Packages/` 아래에 통째로 복사해도 된다(embedded package).
 
 ### 사용법
@@ -51,26 +51,44 @@ GameLogger.Info("Combat", "보스 격파");
 GameLogger.Warn("System", "메모리 부족");
 GameLogger.Data("Info", "Run", "런 종료", new MetricSample { key = "RunDuration" });
 
-// 지표 — 서버가 세션·월 단위로 집계한다
+// 지표 — 개발 빌드에서는 LogKit 서버, 릴리스 빌드에서는 PostHog session_end에 자동 첨부된다
 GameLogger.Count("EnemyDefeated");   // 발생 횟수 +1
 GameLogger.Measure("RunDuration", 5); // 값 기록(횟수 + 합계 → 평균 자동 계산)
+
+// 제품 이벤트 — 개발/에디터에서는 LogKit(Event 카테고리), 릴리스 빌드에서는 PostHog(/batch/)로 전송
+GameLogger.Track("run_end", new MyRunSummary { gold = 1200, column = 4 });
+GameLogger.TrackJson("rebirth", "{\"tier\":2,\"total_gold\":54000}");
+
+// 게임 설정 화면용 텔레메트리 동의(Opt-out) 토글
+GameLogger.SetTelemetryEnabled(false);
 ```
+
+### 개발(LogKit) vs 릴리스(PostHog) 자동 분리
+
+| 빌드 유형 | 전송 대상 | 수집 범위 | 빌드 환경변수 (`LogKitBuildStep`) |
+| --- | --- | --- | --- |
+| **Editor / Development Build** | 사내 **LogKit 서버** | Unity 콘솔 + `Info`/`Warn`/`Error`/`Data`/`Track` + `Count`/`Measure` + 로컬 `Logs/` | `LOGKIT_SERVER_URL`, `LOGKIT_UPLOAD_KEY` |
+| **Release Build** (Steam 출시용) | **PostHog** (기본값) 또는 비활성화 | `session_start` · `session_end`(지표 포함) · `Track`/`TrackJson` (세션당 최대 60건) · 중복 제거 `$exception` (세션당 최대 20건, 사용자 경로 PII 마스킹, `$process_person_profile=false`). 일반 콘솔 로그는 전송하지 않으며 LogKit 내부 URL·키는 빌드에 포함되지 않는다 | `LOGKIT_POSTHOG_API_KEY` (`phc_...`), `LOGKIT_POSTHOG_HOST` (기본 `https://us.i.posthog.com`), `LOGKIT_RELEASE_BACKEND` (`posthog`\|`disabled`\|`logkit`) |
 
 설정은 씬에 `GameLogger` 컴포넌트를 배치해 Inspector에서 덮어쓸 수 있다(없으면 코드 기본값).
 
 | 설정 | 기본값 | 설명 |
 | --- | --- | --- |
 | Development Server Url | `http://localhost:5000/api/logs` | 에디터·Development Build에서 사용 |
-| Release Server Url | `http://localhost:5000/api/logs` | 일반 빌드에서 사용 |
-| Api Key | (필수, 비워 두지 않는다) | 프로젝트 업로드 키. 서버 `Projects`에 등록한 키와 같아야 한다. 프로젝트 라벨은 이 키로 서버가 정한다 |
-| Capture Unity Logs | true | `Debug.Log` 계열 자동 캡처 |
+| Release Server Url | `http://localhost:5000/api/logs` | 릴리스에서 `Release Backend=LogKit`으로 명시한 경우에만 사용 |
+| Api Key | (필수, 비워 두지 않는다) | 개발 빌드 LogKit 업로드 키. 서버 `Projects`에 등록한 키와 같아야 한다 |
+| Release Backend | `PostHog` | 릴리스 빌드 전송 대상 (`PostHog` \| `Disabled` \| `LogKit`). `PostHog` 선택 시 API 키가 비어 있으면 안전하게 비활성화된다 |
+| PostHog Host | `https://us.i.posthog.com` | PostHog 수집 호스트 (EU 클라우드는 `https://eu.i.posthog.com`) |
+| PostHog Api Key | (비움) | PostHog Project API Key (`phc_...`). 빌드 환경변수 `LOGKIT_POSTHOG_API_KEY` 또는 `GameLogger.ConfigurePostHog(...)`로 주입 |
+| Capture Release Exceptions | true | 릴리스 빌드에서 Unity `Error`/`Exception`을 중복 제거·PII 마스킹 후 PostHog `$exception`으로 전송 |
+| Capture Unity Logs | true | 개발/에디터 빌드에서 `Debug.Log` 계열 자동 캡처 |
 | Flush Interval Seconds | 5 | 큐 → 로컬 파일 기록 주기 |
 | Upload Interval Seconds | 5 | 새로 쌓인 로그를 서버로 보내는 주기. 0 이하면 종료 때만 보낸다 |
 | Upload On Quit | true | 종료 시 남은 로그 마무리 전송 |
 | Retry Pending On Startup | true | 기동 시 미전송 파일 재전송 |
 | Request Timeout Seconds | 5 | HTTP 타임아웃 |
 
-- 키와 주소를 넣는 경로는 두 가지다. CI 빌드는 `LogKitBuildStep`이 빌드 단계에서 `LOGKIT_SERVER_URL`·`LOGKIT_UPLOAD_KEY` 환경 변수를 읽어 빌드에 주입하고(끝나면 임시 설정 파일을 지운다), 에디터 Play는 Inspector 값이나 `GameLogger.Configure(...)`를 쓴다. 빌드로 주입된 값은 Inspector·Configure 값이 비었을 때만 쓰인다.
+- 키와 주소를 넣는 우선순위는 **CI 환경변수 > `UserSettings/LogKitLocal.json` (`Tools > LogKit > 설정 및 상태` 창) > Inspector/`Configure`** 순이다. CI에서는 환경변수(`LOGKIT_SERVER_URL`/`LOGKIT_UPLOAD_KEY` 또는 릴리스용 `LOGKIT_POSTHOG_API_KEY`)를 쓰고, 개발 PC 로컬 빌드에서는 `Tools > LogKit > 설정 및 상태` 창에 한 번만 저장해 두면 환경변수 없이 `Build` 버튼만으로 개발(LogKit)·릴리스(PostHog) 설정이 자동 주입된다(빌드가 끝나면 임시 `Resources/LogKitBuildConfig.json`은 즉시 삭제된다).
 - 로컬 버퍼: `Application.persistentDataPath/Logs/{세션ID}.jsonl` + `{세션ID}.metrics.json` + `{세션ID}.progress.json`(보낸 위치). 마무리 전송 성공 시 함께 삭제
 - 세션당 기록 상한은 없다. 전송 워커는 진행 위치 뒤에 새로 쌓인 줄만 읽어 보내므로 세션이 길어도 한 번 전송 비용은 그 사이 쌓인 양에 비례한다.
 - 한 파트는 최대 20,000건 또는 항목 JSON 4MB(압축 전)로, 서버 본문 상한(기본 5MB gzip)을 넘지 않는다. 밀린 양이 많으면 여러 파트로 연달아 보낸다.

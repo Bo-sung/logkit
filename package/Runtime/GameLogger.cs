@@ -37,13 +37,25 @@ namespace LogKit
         private const int PAUSE_FLUSH_TIMEOUT_MILLISECONDS = 1000;
 
         private const int PRE_INIT_CAPACITY = 1000;
+        private const int PRE_INIT_EVENTS_CAPACITY = 60;
+        private const string TELEMETRY_PREF_KEY = "LogKit.TelemetryEnabled";
+        private const string ANONYMOUS_ID_PREF_KEY = "LogKit.AnonymousId";
+        private const string EVENT_CATEGORY = "Event";
 
-        [Header("서버 연결")]
+        [Header("서버 연결 (개발/에디터 전용)")]
         // 서버 연결 값이며 Inspector에서 덮어쓸 수 있다.
         [SerializeField] private string _developmentServerUrl = DEFAULT_SERVER_URL;
         [SerializeField] private string _releaseServerUrl = DEFAULT_SERVER_URL;
         // 프로젝트 업로드 키. 서버가 이 키로 프로젝트를 정하므로 프로젝트마다 다른 값을 넣는다. 기본값을 두지 않는다.
         [SerializeField] private string _apiKey = string.Empty;
+
+        [Header("릴리즈 빌드 (PostHog)")]
+        [SerializeField] private TelemetryBackend _releaseBackend = TelemetryBackend.PostHog;
+        [SerializeField] private string _posthogHost = PostHogClient.DefaultHost;
+        [SerializeField] private string _posthogApiKey = string.Empty;
+        [SerializeField] private bool _captureReleaseExceptions = true;
+        [SerializeField] private int _maxReleaseEventsPerSession = PostHogClient.DefaultMaxEventsPerSession;
+        [SerializeField] private int _maxReleaseExceptionsPerSession = PostHogClient.DefaultMaxExceptionsPerSession;
 
         [Header("수집 설정")]
         [SerializeField] private bool _captureUnityLogs = true;
@@ -64,9 +76,11 @@ namespace LogKit
         private static readonly object _configLock = new object();
         private static Overrides _overrides;
         private static readonly Queue<(LogEntry entry, bool unity)> _preInitQueue = new Queue<(LogEntry, bool)>();
+        private static readonly Queue<(string eventName, string propertiesJson)> _preInitEvents = new Queue<(string, string)>();
         private static readonly Dictionary<string, MetricAccumulator> _preInitMetrics = new Dictionary<string, MetricAccumulator>();
         private static int _missingKeyWarned;
         private static int _authWarned;
+        private static bool? _telemetryEnabledOverride;
 
         /// <summary>Configure로 넣은 기동 전 설정. 초기화 때 인스펙터 값 위에 덮어쓰고 비워진다.</summary>
         private sealed class Overrides
@@ -81,6 +95,12 @@ namespace LogKit
             public int? RequestTimeoutSeconds;
             public float? UploadIntervalSeconds;
             public bool? FlushOnPause;
+            public TelemetryBackend? ReleaseBackend;
+            public string PostHogHost;
+            public string PostHogApiKey;
+            public bool? CaptureReleaseExceptions;
+            public int? MaxReleaseEventsPerSession;
+            public int? MaxReleaseExceptionsPerSession;
         }
 
         private readonly object _queueLock = new object();
@@ -88,6 +108,10 @@ namespace LogKit
         private readonly Queue<LogEntry> _queue = new Queue<LogEntry>();
         private readonly ConcurrentDictionary<string, MetricAccumulator> _metrics = new ConcurrentDictionary<string, MetricAccumulator>(StringComparer.Ordinal);
         private volatile LogUploader _uploader;
+        private volatile PostHogClient _postHogClient;
+        private TelemetryBackend _activeBackend = TelemetryBackend.LogKit;
+        private bool _releaseBackendExplicit;
+        private DateTime _sessionStartTimeUtc;
         // 여러 출처를 조합할 때 진단 창은 실제로 사용한 값 중 가장 우선순위가 높은 출처를 표시한다.
         private enum ConfigSource { Default, BuildConfig, EditorEnv, EditorLocal, Inspector, Configure }
         private ConfigSource _urlSource;
@@ -156,11 +180,108 @@ namespace LogKit
                 _quitting = false;
                 _overrides = null;
                 _preInitQueue.Clear();
+                _preInitEvents.Clear();
                 _preInitMetrics.Clear();
                 _missingKeyWarned = _authWarned = 0;
+                _telemetryEnabledOverride = null;
             }
             Application.logMessageReceivedThreaded -= CaptureUnityLog;
             Application.logMessageReceivedThreaded += CaptureUnityLog;
+        }
+
+        /// <summary>현재 활성 전송 백엔드(에디터·개발 빌드는 LogKit, 릴리스 빌드는 PostHog 또는 Disabled).</summary>
+        public static TelemetryBackend ActiveBackend
+        {
+            get
+            {
+                GameLogger logger = _instance;
+                if (!ReferenceEquals(logger, null))
+                    return logger._activeBackend;
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+                return TelemetryBackend.LogKit;
+#else
+                return TelemetryBackend.PostHog;
+#endif
+            }
+        }
+
+        /// <summary>유저 텔레메트리 동의 여부(기본 true). 게임 설정 화면에서 Opt-out 토글로 사용한다.</summary>
+        public static bool IsTelemetryEnabled
+        {
+            get
+            {
+                if (_telemetryEnabledOverride.HasValue)
+                    return _telemetryEnabledOverride.Value;
+                try
+                {
+                    return PlayerPrefs.GetInt(TELEMETRY_PREF_KEY, 1) != 0;
+                }
+                catch
+                {
+                    return true;
+                }
+            }
+        }
+
+        /// <summary>
+        /// 릴리스 빌드 텔레메트리(PostHog) 전송 허용 여부를 설정하고 PlayerPrefs에 저장한다.
+        /// false로 바꾸면 실행 중인 PostHog 전송을 즉시 멈춘다.
+        /// </summary>
+        public static void SetTelemetryEnabled(bool enabled)
+        {
+            _telemetryEnabledOverride = enabled;
+            try
+            {
+                PlayerPrefs.SetInt(TELEMETRY_PREF_KEY, enabled ? 1 : 0);
+                PlayerPrefs.Save();
+            }
+            catch
+            {
+                // PlayerPrefs 저장 불가 환경(테스트 등)에서는 메모리 상태만 유지한다.
+            }
+
+            if (!enabled)
+            {
+                GameLogger logger = _instance;
+                if (!ReferenceEquals(logger, null) && logger._activeBackend == TelemetryBackend.PostHog)
+                {
+                    PostHogClient client = logger._postHogClient;
+                    logger._postHogClient = null;
+                    logger._activeBackend = TelemetryBackend.Disabled;
+                    client?.StopAndFlush(0);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 릴리스 빌드용 PostHog 설정을 코드로 지정한다.
+        /// 초기화 전에 호출하면 초기화 시 적용되고, 개발/에디터 빌드에서는 LogKit 서버를 유지하므로 PostHog로 전송되지 않는다.
+        /// </summary>
+        public static void ConfigurePostHog(
+            string apiKey = null,
+            string host = null,
+            bool? captureExceptions = null,
+            int? maxEventsPerSession = null,
+            int? maxExceptionsPerSession = null,
+            TelemetryBackend? releaseBackend = null)
+        {
+            lock (_configLock)
+            {
+                GameLogger logger = _instance;
+                if (!ReferenceEquals(logger, null))
+                {
+                    logger.ApplyPostHogValues(apiKey, host, captureExceptions, maxEventsPerSession, maxExceptionsPerSession, releaseBackend);
+                    return;
+                }
+                if (_overrides == null)
+                    _overrides = new Overrides();
+                if (apiKey != null) _overrides.PostHogApiKey = apiKey;
+                if (host != null) _overrides.PostHogHost = host;
+                if (captureExceptions.HasValue) _overrides.CaptureReleaseExceptions = captureExceptions;
+                if (maxEventsPerSession.HasValue) _overrides.MaxReleaseEventsPerSession = maxEventsPerSession;
+                if (maxExceptionsPerSession.HasValue) _overrides.MaxReleaseExceptionsPerSession = maxExceptionsPerSession;
+                if (releaseBackend.HasValue) _overrides.ReleaseBackend = releaseBackend;
+            }
         }
 
         /// <summary>
@@ -259,9 +380,32 @@ namespace LogKit
             if (apiKey != null) _keySource = string.IsNullOrWhiteSpace(apiKey) ? ConfigSource.Default : ConfigSource.Configure;
         }
 
+        private void ApplyPostHogValues(
+            string apiKey,
+            string host,
+            bool? captureExceptions,
+            int? maxEventsPerSession,
+            int? maxExceptionsPerSession,
+            TelemetryBackend? releaseBackend)
+        {
+            if (apiKey != null) _posthogApiKey = apiKey;
+            if (host != null) _posthogHost = host;
+            if (captureExceptions.HasValue) _captureReleaseExceptions = captureExceptions.Value;
+            if (maxEventsPerSession.HasValue) _maxReleaseEventsPerSession = maxEventsPerSession.Value;
+            if (maxExceptionsPerSession.HasValue) _maxReleaseExceptionsPerSession = maxExceptionsPerSession.Value;
+            if (releaseBackend.HasValue)
+            {
+                _releaseBackend = releaseBackend.Value;
+                _releaseBackendExplicit = true;
+            }
+        }
+
         /// <summary>현재 필드 값으로 전송기를 다시 만든다. 설정 변경 후 호출한다.</summary>
         private void RebuildUploader()
         {
+            if (_activeBackend != TelemetryBackend.LogKit)
+                return;
+
             lock (_stateLock)
             {
                 _uploader = _uploadEnabled ? new LogUploader(ResolveServerUrl(), _apiKey, _requestTimeoutSeconds) : null;
@@ -281,6 +425,57 @@ namespace LogKit
                 return;
 
             ApplyFallback(config.serverUrl, config.uploadKey, ConfigSource.BuildConfig);
+            if (!string.IsNullOrWhiteSpace(config.posthogApiKey) && string.IsNullOrWhiteSpace(_posthogApiKey))
+                _posthogApiKey = config.posthogApiKey.Trim();
+            if (!string.IsNullOrWhiteSpace(config.posthogHost)
+                && (string.IsNullOrWhiteSpace(_posthogHost) || _posthogHost == PostHogClient.DefaultHost))
+                _posthogHost = config.posthogHost.Trim();
+            if (!_releaseBackendExplicit && TryParseBackend(config.releaseBackend, out TelemetryBackend parsed))
+            {
+                _releaseBackend = parsed;
+                _releaseBackendExplicit = true;
+            }
+        }
+
+        private static bool TryParseBackend(string value, out TelemetryBackend backend)
+        {
+            if (string.Equals(value, "posthog", StringComparison.OrdinalIgnoreCase))
+            {
+                backend = TelemetryBackend.PostHog;
+                return true;
+            }
+            if (string.Equals(value, "disabled", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(value, "none", StringComparison.OrdinalIgnoreCase))
+            {
+                backend = TelemetryBackend.Disabled;
+                return true;
+            }
+            if (string.Equals(value, "logkit", StringComparison.OrdinalIgnoreCase))
+            {
+                backend = TelemetryBackend.LogKit;
+                return true;
+            }
+            backend = TelemetryBackend.PostHog;
+            return false;
+        }
+
+        private TelemetryBackend ResolveActiveBackend()
+        {
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+            return TelemetryBackend.LogKit;
+#else
+            if (!IsTelemetryEnabled)
+                return TelemetryBackend.Disabled;
+            if (_releaseBackend == TelemetryBackend.Disabled)
+                return TelemetryBackend.Disabled;
+            if (_releaseBackend == TelemetryBackend.PostHog)
+            {
+                if (!string.IsNullOrWhiteSpace(_posthogApiKey))
+                    return TelemetryBackend.PostHog;
+                return TelemetryBackend.Disabled;
+            }
+            return TelemetryBackend.LogKit;
+#endif
         }
 
         private void ApplyFallback(string url, string key, ConfigSource source)
@@ -322,6 +517,80 @@ namespace LogKit
                 overrides.CaptureUnityLogs, overrides.FlushIntervalSeconds,
                 overrides.UploadOnQuit, overrides.RetryPendingOnStartup, overrides.RequestTimeoutSeconds,
                 overrides.UploadIntervalSeconds, overrides.FlushOnPause);
+            ApplyPostHogValues(overrides.PostHogApiKey, overrides.PostHogHost, overrides.CaptureReleaseExceptions,
+                overrides.MaxReleaseEventsPerSession, overrides.MaxReleaseExceptionsPerSession, overrides.ReleaseBackend);
+        }
+
+        /// <summary>
+        /// 제품 분석용 요약 이벤트를 기록한다.
+        /// 개발/에디터 빌드에서는 LogKit 서버에 Event 카테고리로 기록되고, 릴리스 빌드에서는 PostHog로 배치 전송된다.
+        /// properties는 직렬화 가능한 객체나 JSON 객체 문자열을 받는다.
+        /// </summary>
+        public static void Track(string eventName, object properties = null)
+        {
+            if (string.IsNullOrWhiteSpace(eventName))
+                return;
+
+            string json = string.Empty;
+            if (properties != null)
+            {
+                try
+                {
+                    json = properties is string text ? text : JsonUtility.ToJson(properties);
+                }
+                catch
+                {
+                    json = string.Empty;
+                }
+            }
+            TrackJson(eventName, json);
+        }
+
+        /// <summary>
+        /// JSON 객체 문자열을 그대로 담아 제품 분석 이벤트를 기록한다(StringBuilder 직렬화 등 할당 최소화용).
+        /// 개발/에디터에서는 LogKit에 기록되고 릴리스에서는 PostHog로 전송된다.
+        /// </summary>
+        public static void TrackJson(string eventName, string propertiesJson)
+        {
+            if (string.IsNullOrWhiteSpace(eventName) || _quitting)
+                return;
+
+            GameLogger logger = _instance;
+            if (ReferenceEquals(logger, null))
+            {
+                lock (_configLock)
+                {
+                    logger = _instance;
+                    if (ReferenceEquals(logger, null))
+                    {
+                        if (!_quitting && _preInitEvents.Count < PRE_INIT_EVENTS_CAPACITY)
+                            _preInitEvents.Enqueue((eventName.Trim(), propertiesJson ?? string.Empty));
+                        return;
+                    }
+                }
+            }
+
+            if (logger._quitFlushTriggered)
+                return;
+
+            if (logger._activeBackend == TelemetryBackend.PostHog)
+            {
+                logger._postHogClient?.EnqueueCustomEvent(eventName, logger._currentSceneName, propertiesJson);
+                return;
+            }
+
+            if (logger._activeBackend == TelemetryBackend.LogKit)
+            {
+                Submit(new LogEntry
+                {
+                    timestampUtc = DateTime.UtcNow.ToString("o"),
+                    level = LEVEL_INFO,
+                    category = EVENT_CATEGORY,
+                    message = eventName.Trim(),
+                    dataJson = propertiesJson ?? string.Empty,
+                    stackTrace = string.Empty
+                }, false);
+            }
         }
 
         /// <summary>
@@ -358,19 +627,31 @@ namespace LogKit
                     {
                         queuedEntries = _preInitQueue.Count, configSource = "Default", serverUrl = DEFAULT_SERVER_URL,
                         lastUploadStatus = "None", sessionId = string.Empty, lastError = string.Empty,
-                        lastUploadUtc = string.Empty, logDirectory = string.Empty
+                        lastUploadUtc = string.Empty, logDirectory = string.Empty, activeBackend = ActiveBackend.ToString()
                     };
                 lock (logger._stateLock)
                 lock (logger._queueLock)
+                {
+                    bool isPostHog = logger._activeBackend == TelemetryBackend.PostHog;
+                    PostHogClient ph = logger._postHogClient;
                     return new LogKitStatusSnapshot
                     {
-                        isInitialized = logger._bootstrapped, sessionId = logger._sessionId, serverUrl = logger.ResolveServerUrl(),
-                        configSource = logger.GetConfigSource().ToString(), hasApiKey = !string.IsNullOrWhiteSpace(logger._apiKey),
-                        uploadEnabled = logger._uploadEnabled, queuedEntries = logger._queue.Count, sentParts = logger._sentParts,
+                        isInitialized = logger._bootstrapped,
+                        sessionId = logger._sessionId,
+                        serverUrl = isPostHog ? (ph != null ? ph.EndpointUrl : PostHogClient.NormalizeHost(logger._posthogHost) + "/batch/") : logger.ResolveServerUrl(),
+                        configSource = logger.GetConfigSource().ToString(),
+                        hasApiKey = isPostHog ? !string.IsNullOrWhiteSpace(logger._posthogApiKey) : !string.IsNullOrWhiteSpace(logger._apiKey),
+                        uploadEnabled = isPostHog ? ph != null : logger._uploadEnabled,
+                        queuedEntries = isPostHog ? (ph != null ? ph.QueuedCount : 0) : logger._queue.Count,
+                        sentParts = logger._sentParts,
                         lastHttpStatusCode = logger._lastHttpStatusCode,
-                        lastUploadStatus = logger._uploadEnabled ? logger._lastUploadStatus : "Disabled",
-                        lastError = logger._lastError, lastUploadUtc = logger._lastUploadUtc, logDirectory = logger._logDirectory
+                        lastUploadStatus = logger._activeBackend == TelemetryBackend.Disabled ? "Disabled" : (isPostHog || logger._uploadEnabled ? logger._lastUploadStatus : "Disabled"),
+                        lastError = logger._lastError,
+                        lastUploadUtc = logger._lastUploadUtc,
+                        logDirectory = isPostHog ? string.Empty : logger._logDirectory,
+                        activeBackend = logger._activeBackend.ToString()
                     };
+                }
             }
         }
 
@@ -547,6 +828,14 @@ namespace LogKit
         private void FlushNowInternal(int timeoutMilliseconds)
         {
             if (_quitFlushTriggered) return;
+            if (_activeBackend == TelemetryBackend.PostHog)
+            {
+                _postHogClient?.FlushNow(timeoutMilliseconds);
+                return;
+            }
+            if (_activeBackend != TelemetryBackend.LogKit)
+                return;
+
             FlushQueue();
 
             LogUploader uploader = _uploader;
@@ -576,11 +865,18 @@ namespace LogKit
         {
             if (_instance == this)
             {
-                if (!_quitFlushTriggered && _writer != null)
+                if (!_quitFlushTriggered)
                 {
                     _quitFlushTriggered = true;
-                    FlushQueue();
-                    _shipper.ReleaseWhenIdle(_writer);
+                    if (_activeBackend == TelemetryBackend.PostHog)
+                    {
+                        _postHogClient?.StopAndFlush(0);
+                    }
+                    else if (_writer != null)
+                    {
+                        FlushQueue();
+                        _shipper.ReleaseWhenIdle(_writer);
+                    }
                 }
                 lock (_configLock) _instance = null;
             }
@@ -596,7 +892,8 @@ namespace LogKit
                 return;
 
             _sessionId = CreateSessionId();
-            _sessionStartedAtUtc = DateTime.UtcNow.ToString("o");
+            _sessionStartTimeUtc = DateTime.UtcNow;
+            _sessionStartedAtUtc = _sessionStartTimeUtc.ToString("o");
             // Application.version 등은 메인 스레드에서만 읽을 수 있으므로 헤더를 여기서 미리 만든다.
             // 세션 파일은 워커 스레드가 처음 만들 수 있다.
             _sessionHeader = new LogSessionHeader
@@ -628,30 +925,113 @@ namespace LogKit
                     Environment.GetEnvironmentVariable("LOGKIT_UPLOAD_KEY"), ConfigSource.EditorEnv);
 #endif
                 ApplyBuildConfig();
-                _writer = new LogFileWriter(_logDirectory, _sessionId);
-                _shipper = new LogShipper(_writer.CurrentFilePath, RecordUpload);
-                while (_preInitQueue.Count > 0)
-                {
-                    var pending = _preInitQueue.Dequeue();
-                    if (pending.unity && !_captureUnityLogs) continue;
-                    pending.entry.scene = _currentSceneName;
-                    _queue.Enqueue(pending.entry);
-                }
+                _activeBackend = ResolveActiveBackend();
+
                 foreach (var pair in _preInitMetrics) _metrics[pair.Key] = pair.Value;
                 if (_preInitMetrics.Count != 0) _metricsDirty = 1;
                 _preInitMetrics.Clear();
+
+                if (_activeBackend == TelemetryBackend.LogKit)
+                {
+                    _writer = new LogFileWriter(_logDirectory, _sessionId);
+                    _shipper = new LogShipper(_writer.CurrentFilePath, RecordUpload);
+                    while (_preInitQueue.Count > 0)
+                    {
+                        var pending = _preInitQueue.Dequeue();
+                        if (pending.unity && !_captureUnityLogs) continue;
+                        pending.entry.scene = _currentSceneName;
+                        _queue.Enqueue(pending.entry);
+                    }
+                    while (_preInitEvents.Count > 0)
+                    {
+                        var ev = _preInitEvents.Dequeue();
+                        _queue.Enqueue(new LogEntry
+                        {
+                            timestampUtc = DateTime.UtcNow.ToString("o"),
+                            level = LEVEL_INFO,
+                            category = EVENT_CATEGORY,
+                            scene = _currentSceneName,
+                            message = ev.eventName,
+                            dataJson = ev.propertiesJson,
+                            stackTrace = string.Empty
+                        });
+                    }
+                }
+                else if (_activeBackend == TelemetryBackend.PostHog)
+                {
+                    string distinctId = GetOrCreateAnonymousId();
+                    _postHogClient = new PostHogClient(
+                        _posthogHost,
+                        _posthogApiKey,
+                        distinctId,
+                        _sessionId,
+                        _sessionHeader.appVersion,
+                        _sessionHeader.unityVersion,
+                        _sessionHeader.platform,
+                        _requestTimeoutSeconds,
+                        _maxReleaseEventsPerSession,
+                        _maxReleaseExceptionsPerSession,
+                        RecordUpload);
+                    _postHogClient.EnqueueSessionStart(_currentSceneName);
+                    while (_preInitEvents.Count > 0)
+                    {
+                        var ev = _preInitEvents.Dequeue();
+                        _postHogClient.EnqueueCustomEvent(ev.eventName, _currentSceneName, ev.propertiesJson);
+                    }
+                    while (_preInitQueue.Count > 0)
+                    {
+                        var pending = _preInitQueue.Dequeue();
+                        if (_captureReleaseExceptions && (pending.entry.level == "Exception" || pending.entry.level == LEVEL_ERROR || pending.entry.level == "Assert"))
+                        {
+                            bool handled = !pending.unity;
+                            string level = pending.entry.level == "Exception" ? "fatal" : "error";
+                            _postHogClient.EnqueueException(pending.entry.category, pending.entry.message, pending.entry.stackTrace, level, _currentSceneName, handled);
+                        }
+                    }
+                }
+                else
+                {
+                    _preInitQueue.Clear();
+                    _preInitEvents.Clear();
+                }
+
                 _bootstrapped = true;
                 _captureActive = isActiveAndEnabled;
                 _instance = this;
                 RebuildUploader();
             }
 
-            RetryPendingUploads();
+            if (_activeBackend == TelemetryBackend.LogKit)
+                RetryPendingUploads();
+        }
+
+        private static string GetOrCreateAnonymousId()
+        {
+            try
+            {
+                string existing = PlayerPrefs.GetString(ANONYMOUS_ID_PREF_KEY, string.Empty);
+                if (!string.IsNullOrWhiteSpace(existing))
+                    return existing;
+                string created = Guid.NewGuid().ToString("N");
+                PlayerPrefs.SetString(ANONYMOUS_ID_PREF_KEY, created);
+                PlayerPrefs.Save();
+                return created;
+            }
+            catch
+            {
+                return Guid.NewGuid().ToString("N");
+            }
         }
 
         private void StartWorkers()
         {
-            if (_workers != null || !_bootstrapped) return;
+            if (!_bootstrapped) return;
+            if (_activeBackend == TelemetryBackend.PostHog)
+            {
+                _postHogClient?.Start();
+                return;
+            }
+            if (_activeBackend != TelemetryBackend.LogKit || _workers != null) return;
             WorkerRun run = _workers = new WorkerRun();
             _writerThread = new Thread(() => WriterLoop(run)) { IsBackground = true, Name = "LogKit.Writer" };
             _writerThread.Start();
@@ -684,8 +1064,29 @@ namespace LogKit
         private static void CaptureUnityLog(string condition, string stackTrace, LogType type)
         {
             GameLogger logger = _instance;
-            if (_quitting || (!ReferenceEquals(logger, null) && (!logger._captureUnityLogs || !logger._captureActive)))
+            if (_quitting)
                 return;
+
+            if (!ReferenceEquals(logger, null))
+            {
+                if (!logger._captureActive)
+                    return;
+                if (logger._activeBackend == TelemetryBackend.Disabled)
+                    return;
+                if (logger._activeBackend == TelemetryBackend.PostHog)
+                {
+                    if (!logger._captureReleaseExceptions)
+                        return;
+                    if (type != LogType.Exception && type != LogType.Error && type != LogType.Assert)
+                        return;
+                    string exType = type == LogType.Exception ? "UnityException" : (type == LogType.Assert ? "UnityAssert" : "UnityError");
+                    string level = type == LogType.Exception ? "fatal" : "error";
+                    logger._postHogClient?.EnqueueException(exType, condition, stackTrace, level, logger._currentSceneName, handled: false);
+                    return;
+                }
+                if (!logger._captureUnityLogs)
+                    return;
+            }
 
             bool isError = type == LogType.Error || type == LogType.Assert || type == LogType.Exception;
             Submit(new LogEntry
@@ -764,6 +1165,15 @@ namespace LogKit
                     }
                 }
             }
+            if (logger._activeBackend == TelemetryBackend.Disabled) return;
+            if (logger._activeBackend == TelemetryBackend.PostHog)
+            {
+                if (!unity && logger._captureReleaseExceptions && (entry.level == LEVEL_ERROR || entry.level == "Exception"))
+                {
+                    logger._postHogClient?.EnqueueException(entry.category, entry.message, entry.stackTrace, "error", logger._currentSceneName, handled: true);
+                }
+                return;
+            }
             if (unity && (!logger._captureActive || !logger._captureUnityLogs)) return;
             entry.scene = logger._currentSceneName;
             lock (logger._queueLock)
@@ -800,6 +1210,8 @@ namespace LogKit
         /// </summary>
         private void FlushQueue()
         {
+            if (_activeBackend != TelemetryBackend.LogKit || _writer == null)
+                return;
             lock (_stateLock)
             {
                 bool dirty = Interlocked.Exchange(ref _metricsDirty, 0) != 0;
@@ -921,6 +1333,21 @@ namespace LogKit
             if (_quitFlushTriggered)
                 return;
             _quitFlushTriggered = true;
+
+            if (_activeBackend == TelemetryBackend.PostHog)
+            {
+                PostHogClient client = _postHogClient;
+                if (client != null)
+                {
+                    double durationSec = Math.Max(0.0, (DateTime.UtcNow - _sessionStartTimeUtc).TotalSeconds);
+                    client.EnqueueSessionEnd(_currentSceneName, durationSec, endedCleanly: true, SnapshotMetrics());
+                    client.StopAndFlush(Math.Min(waitMilliseconds, 2000));
+                }
+                return;
+            }
+
+            if (_activeBackend != TelemetryBackend.LogKit)
+                return;
 
             StopWorkers(QUIT_WRITER_JOIN_MILLISECONDS);
             FlushQueue();

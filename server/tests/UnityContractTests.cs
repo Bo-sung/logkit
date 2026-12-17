@@ -40,7 +40,7 @@ public sealed class UnityContractTests
     private const string ProbeFile = "BuildFailureProbe.cs";
 
     /// <summary>드라이버가 항목을 하나도 실행하지 않고 끝나는 사고를 잡기 위한 최소 검사 수.</summary>
-    private const int MinimumDriverChecks = 64;
+    private const int MinimumDriverChecks = 76;
 
     private const int DefaultTimeoutSeconds = 1500;
 
@@ -279,6 +279,34 @@ public sealed class UnityContractTests
             Assert.DoesNotContain(token, window, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain(token, localConfig, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain(token, extensions, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public void PostHogReleaseContracts_KeepAnonymousEventsPiiScrubbingAndPublicTokenGuard()
+    {
+        string posthog = Read("package/Runtime/PostHogClient.cs");
+        string step = Read("package/Editor/LogKitBuildStep.cs");
+        string logger = Read("package/Runtime/GameLogger.cs");
+
+        Assert.Contains("\\\"$process_person_profile\\\":false", posthog, StringComparison.Ordinal);
+        Assert.Contains("\\\"$exception_list\\\"", posthog, StringComparison.Ordinal);
+        Assert.Contains("ScrubPiiPaths", posthog, StringComparison.Ordinal);
+        Assert.Contains("_seenExceptions.Add(", posthog, StringComparison.Ordinal);
+
+        Assert.Contains("LOGKIT_POSTHOG_API_KEY", step, StringComparison.Ordinal);
+        Assert.Contains("LOGKIT_POSTHOG_HOST", step, StringComparison.Ordinal);
+        Assert.Contains("LOGKIT_RELEASE_BACKEND", step, StringComparison.Ordinal);
+        Assert.Contains("StartsWith(\"phc_\"", step, StringComparison.Ordinal);
+
+        Assert.Contains("public static void Track(", logger, StringComparison.Ordinal);
+        Assert.Contains("public static void TrackJson(", logger, StringComparison.Ordinal);
+        Assert.Contains("public static void ConfigurePostHog(", logger, StringComparison.Ordinal);
+        Assert.Contains("public static void SetTelemetryEnabled(", logger, StringComparison.Ordinal);
+
+        foreach (string token in ProductionStrings())
+        {
+            Assert.DoesNotContain(token, posthog, StringComparison.OrdinalIgnoreCase);
         }
     }
 

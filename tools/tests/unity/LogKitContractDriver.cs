@@ -842,6 +842,134 @@ public static class LogKitContractDriver
             }
         }
 
+        // 3-6b) PostHog 릴리즈 빌드 계약:
+        // - 릴리즈 빌드 + LOGKIT_POSTHOG_API_KEY 설정 시 serverUrl·uploadKey는 비워지고 posthog만 기록
+        // - Personal Key(phx_)는 거부
+        // - LOGKIT_RELEASE_BACKEND=disabled 는 비밀 없이 disabled만 기록
+        // - 개발 빌드(EditorUserBuildSettings.development=true)는 LOGKIT_POSTHOG_API_KEY가 있어도 LogKit만 기록
+        string phKeyVar = ConstString(stepType, "PostHogApiKeyVariable");
+        string phHostVar = ConstString(stepType, "PostHogHostVariable");
+        string relBackendVar = ConstString(stepType, "ReleaseBackendVariable");
+        bool prevDevSetting = EditorUserBuildSettings.development;
+        try
+        {
+            EditorUserBuildSettings.development = false;
+            ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
+            ClearBuildEnvironment(phKeyVar, phHostVar, relBackendVar, null);
+
+            // Personal API key(phx_) 거부
+            Environment.SetEnvironmentVariable(phKeyVar, "phx_forbidden_personal_key");
+            Exception phxRejected = InvokeHook(preprocess, step, buildReport);
+            Record("buildStep.posthogRejectsPersonalKey",
+                phxRejected != null && NameOf(phxRejected) == "BuildFailedException"
+                && !Contains(phxRejected.Message, "phx_forbidden_personal_key")
+                && CountResidue(assetsFolder, resourceName) == 0,
+                phxRejected == null ? "accepted phx_" : "type=" + NameOf(phxRejected));
+
+            // 릴리즈 PostHog 설정: 내부 LogKit URL/키가 환경변수에 함께 있어도 절대로 릴리즈 JSON에 섞이지 않아야 한다.
+            Environment.SetEnvironmentVariable(urlVariable, remoteUrl);
+            Environment.SetEnvironmentVariable(keyVariable, _probeKey);
+            Environment.SetEnvironmentVariable(phKeyVar, "phc_contract_test_token_12345");
+            Environment.SetEnvironmentVariable(phHostVar, "https://eu.i.posthog.com/");
+            Exception phOk = InvokeHook(preprocess, step, buildReport);
+            string phJson = File.Exists(configPath) ? File.ReadAllText(configPath) : string.Empty;
+            object phLoaded = string.IsNullOrEmpty(phJson) ? null : JsonUtility.FromJson(phJson, configType);
+            Record("buildStep.posthogReleaseExcludesLogKitSecrets",
+                phOk == null && phLoaded != null
+                && ReadStringField(phLoaded, "releaseBackend") == "posthog"
+                && ReadStringField(phLoaded, "posthogHost") == "https://eu.i.posthog.com"
+                && ReadStringField(phLoaded, "posthogApiKey") == "phc_contract_test_token_12345"
+                && string.IsNullOrEmpty(ReadStringField(phLoaded, "serverUrl"))
+                && string.IsNullOrEmpty(ReadStringField(phLoaded, "uploadKey")),
+                phOk != null ? Describe(phOk) : "backend=" + ReadStringField(phLoaded, "releaseBackend") + " host=" + ReadStringField(phLoaded, "posthogHost"));
+            InvokeHook(postprocess, step, buildReport);
+
+            // disabled 백엔드: 비밀 파일 없이 disabled만 기록
+            ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
+            ClearBuildEnvironment(phKeyVar, phHostVar, relBackendVar, null);
+            Environment.SetEnvironmentVariable(relBackendVar, "disabled");
+            Exception disabledOk = InvokeHook(preprocess, step, buildReport);
+            string disJson = File.Exists(configPath) ? File.ReadAllText(configPath) : string.Empty;
+            object disLoaded = string.IsNullOrEmpty(disJson) ? null : JsonUtility.FromJson(disJson, configType);
+            Record("buildStep.releaseDisabledWritesNoSecrets",
+                disabledOk == null && disLoaded != null
+                && ReadStringField(disLoaded, "releaseBackend") == "disabled"
+                && string.IsNullOrEmpty(ReadStringField(disLoaded, "serverUrl"))
+                && string.IsNullOrEmpty(ReadStringField(disLoaded, "uploadKey"))
+                && string.IsNullOrEmpty(ReadStringField(disLoaded, "posthogApiKey")),
+                disabledOk != null ? Describe(disabledOk) : "backend=" + ReadStringField(disLoaded, "releaseBackend"));
+            InvokeHook(postprocess, step, buildReport);
+
+            // 개발 빌드는 PostHog 키가 환경변수에 있어도 LogKit 서버만 넣는다.
+            EditorUserBuildSettings.development = true;
+            ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
+            ClearBuildEnvironment(phKeyVar, phHostVar, relBackendVar, null);
+            Environment.SetEnvironmentVariable(urlVariable, remoteUrl);
+            Environment.SetEnvironmentVariable(keyVariable, _probeKey);
+            Environment.SetEnvironmentVariable(phKeyVar, "phc_contract_test_token_12345");
+            Exception devOk = InvokeHook(preprocess, step, buildReport);
+            string devJson = File.Exists(configPath) ? File.ReadAllText(configPath) : string.Empty;
+            object devLoaded = string.IsNullOrEmpty(devJson) ? null : JsonUtility.FromJson(devJson, configType);
+            Record("buildStep.developmentBuildUsesLogKitOnly",
+                devOk == null && devLoaded != null
+                && ReadStringField(devLoaded, "serverUrl") == remoteUrl
+                && ReadStringField(devLoaded, "uploadKey") == _probeKey
+                && string.IsNullOrEmpty(ReadStringField(devLoaded, "posthogApiKey")),
+                devOk != null ? Describe(devOk) : "hasServerUrl=" + !string.IsNullOrEmpty(ReadStringField(devLoaded, "serverUrl")) + " hasPhKey=" + !string.IsNullOrEmpty(ReadStringField(devLoaded, "posthogApiKey")));
+            InvokeHook(postprocess, step, buildReport);
+
+            // 로컬 UserSettings/LogKitLocal.json 폴백: 환경변수 없이 릴리스/개발 빌드 모두 자동 주입
+            EditorUserBuildSettings.development = false;
+            ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
+            ClearBuildEnvironment(phKeyVar, phHostVar, relBackendVar, null);
+            LogKitLocalConfig.Save(new LogKitLocalConfig
+            {
+                serverUrl = remoteUrl,
+                apiKey = _probeKey,
+                uploadInEditor = true,
+                posthogHost = "https://us.i.posthog.com",
+                posthogApiKey = "phc_local_fallback_token"
+            });
+            try
+            {
+                Exception localRelOk = InvokeHook(preprocess, step, buildReport);
+                string lrJson = File.Exists(configPath) ? File.ReadAllText(configPath) : string.Empty;
+                object lrLoaded = string.IsNullOrEmpty(lrJson) ? null : JsonUtility.FromJson(lrJson, configType);
+                Record("buildStep.localConfigReleaseUsesPostHogOnly",
+                    localRelOk == null && lrLoaded != null
+                    && ReadStringField(lrLoaded, "releaseBackend") == "posthog"
+                    && ReadStringField(lrLoaded, "posthogApiKey") == "phc_local_fallback_token"
+                    && string.IsNullOrEmpty(ReadStringField(lrLoaded, "serverUrl"))
+                    && string.IsNullOrEmpty(ReadStringField(lrLoaded, "uploadKey")),
+                    localRelOk != null ? Describe(localRelOk) : "backend=" + ReadStringField(lrLoaded, "releaseBackend"));
+                InvokeHook(postprocess, step, buildReport);
+
+                EditorUserBuildSettings.development = true;
+                Exception localDevOk = InvokeHook(preprocess, step, buildReport);
+                string ldJson = File.Exists(configPath) ? File.ReadAllText(configPath) : string.Empty;
+                object ldLoaded = string.IsNullOrEmpty(ldJson) ? null : JsonUtility.FromJson(ldJson, configType);
+                Record("buildStep.localConfigDevUsesLogKitOnly",
+                    localDevOk == null && ldLoaded != null
+                    && ReadStringField(ldLoaded, "serverUrl") == remoteUrl
+                    && ReadStringField(ldLoaded, "uploadKey") == _probeKey
+                    && string.IsNullOrEmpty(ReadStringField(ldLoaded, "posthogApiKey")),
+                    localDevOk != null ? Describe(localDevOk) : "hasUrl=" + !string.IsNullOrEmpty(ReadStringField(ldLoaded, "serverUrl")));
+                InvokeHook(postprocess, step, buildReport);
+            }
+            finally
+            {
+                LogKitLocalConfig.Delete();
+            }
+        }
+        finally
+        {
+            EditorUserBuildSettings.development = prevDevSetting;
+            ClearBuildEnvironment(phKeyVar, phHostVar, relBackendVar, null);
+        }
+
+        // 3-6c) PostHogClient 런타임 계약(PII 마스킹·$exception·중복제거·세션 상한·session_end 지표)
+        RunPostHogClientChecks();
+
         ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
         Environment.SetEnvironmentVariable(FailProbeVariable, null);
 
@@ -860,6 +988,66 @@ public static class LogKitContractDriver
         InvokeHook(postprocess, step, buildReport);
         Record("buildStep.finishedWithNoResidue", CountResidue(assetsFolder, resourceName) == 0,
             "residue=" + CountResidue(assetsFolder, resourceName));
+    }
+
+    private static void RunPostHogClientChecks()
+    {
+        Type clientType = typeof(GameLogger).Assembly.GetType("LogKit.PostHogClient");
+        Record("posthog.typeLoaded", clientType != null, clientType == null ? "missing" : clientType.FullName);
+        if (clientType == null) return;
+
+        BindingFlags anyStatic = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
+        BindingFlags anyInst = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+
+        MethodInfo scrub = clientType.GetMethod("ScrubPiiPaths", anyStatic);
+        string scrubbed = (string)scrub.Invoke(null, new object[] { @"Error at C:\Users\JohnDoe\AppData\foo.cs and /Users/Jane/bar.cs and /home/alice/baz.cs" });
+        Record("posthog.scrubsPiiUserPaths",
+            !Contains(scrubbed, "JohnDoe") && !Contains(scrubbed, "Jane") && !Contains(scrubbed, "alice") && Contains(scrubbed, "<redacted>"),
+            Shorten(scrubbed));
+
+        MethodInfo normalizeHost = clientType.GetMethod("NormalizeHost", anyStatic);
+        string norm = (string)normalizeHost.Invoke(null, new object[] { "https://eu.i.posthog.com/batch/" });
+        Record("posthog.normalizesHost", norm == "https://eu.i.posthog.com", "norm=" + norm);
+
+        ConstructorInfo ctor = clientType.GetConstructors(anyInst)[0];
+        object client = ctor.Invoke(new object[]
+        {
+            "https://us.i.posthog.com", "phc_contract_test", "anon-1", "sess-1", "1.0.0", "6000.3", "WindowsPlayer",
+            5, 2, 2, null
+        });
+
+        MethodInfo enqCustom = clientType.GetMethod("EnqueueCustomEvent", anyInst);
+        bool ev1 = (bool)enqCustom.Invoke(client, new object[] { "run_end", "Main", "{\"gold\":100}" });
+        bool ev2 = (bool)enqCustom.Invoke(client, new object[] { "rebirth", "Main", "{\"tier\":2}" });
+        bool ev3 = (bool)enqCustom.Invoke(client, new object[] { "over_cap", "Main", "{}" });
+        Record("posthog.enforcesCustomEventCap", ev1 && ev2 && !ev3, "ev1=" + ev1 + " ev2=" + ev2 + " ev3=" + ev3);
+
+        MethodInfo enqEx = clientType.GetMethod("EnqueueException", anyInst);
+        bool ex1 = (bool)enqEx.Invoke(client, new object[] { "NullReferenceException", "boom at C:\\Users\\SecretName\\a.cs", "Foo.Bar() (at Assets/Foo.cs:42)", "fatal", "Main", false });
+        bool exDup = (bool)enqEx.Invoke(client, new object[] { "NullReferenceException", "boom at C:\\Users\\SecretName\\a.cs", "Foo.Bar() (at Assets/Foo.cs:42)", "fatal", "Main", false });
+        bool ex2 = (bool)enqEx.Invoke(client, new object[] { "InvalidOperationException", "other", "Baz.Qux() (at Assets/Baz.cs:10)", "error", "Main", true });
+        bool ex3 = (bool)enqEx.Invoke(client, new object[] { "ArgumentException", "third", "", "error", "Main", true });
+        Record("posthog.deduplicatesAndCapsExceptions", ex1 && !exDup && ex2 && !ex3, "ex1=" + ex1 + " dup=" + exDup + " ex2=" + ex2 + " ex3=" + ex3);
+
+        MethodInfo buildEnd = clientType.GetMethod("BuildSessionEndPropertiesJson", anyStatic);
+        string endJson = (string)buildEnd.Invoke(null, new object[]
+        {
+            123.46, true, 2, new[] { new MetricSample { key = "StompCount", count = 10, sum = 250.0 } }
+        });
+        Record("posthog.sessionEndIncludesMetrics",
+            Contains(endJson, "\"duration_sec\":123.5") && Contains(endJson, "\"StompCount\":{\"count\":10,\"sum\":250,\"avg\":25}"),
+            Shorten(endJson));
+
+        // GameLogger.ActiveBackend in Editor must remain LogKit, and Track/SetTelemetryEnabled must be callable without throwing.
+        bool prevTel = GameLogger.IsTelemetryEnabled;
+        GameLogger.SetTelemetryEnabled(false);
+        bool afterDisable = GameLogger.IsTelemetryEnabled;
+        GameLogger.SetTelemetryEnabled(prevTel);
+        GameLogger.Track("contract_test_event", new BoundsWireShape { scene = "Main" });
+        GameLogger.TrackJson("contract_test_json", "{\"ok\":true}");
+        Record("posthog.editorStaysOnLogKitAndOptOutWorks",
+            GameLogger.ActiveBackend == TelemetryBackend.LogKit && !afterDisable && GameLogger.IsTelemetryEnabled == prevTel,
+            "backend=" + GameLogger.ActiveBackend + " afterDisable=" + afterDisable);
     }
 
     private static Exception SeedRemoteBuild(object step, MethodInfo preprocess, object buildReport, string urlVariable, string keyVariable, string url)

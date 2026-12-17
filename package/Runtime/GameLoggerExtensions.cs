@@ -4,6 +4,13 @@ using System.Threading;
 
 namespace LogKit
 {
+    public enum TelemetryBackend
+    {
+        LogKit = 0,
+        PostHog = 1,
+        Disabled = 2
+    }
+
     public struct LogKitStatusSnapshot
     {
         public bool isInitialized;
@@ -19,6 +26,7 @@ namespace LogKit
         public string lastError;
         public string lastUploadUtc;
         public string logDirectory;
+        public string activeBackend;
     }
 
     public struct MeasureScopeToken : IDisposable

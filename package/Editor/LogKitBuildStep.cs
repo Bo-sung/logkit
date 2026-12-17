@@ -22,6 +22,9 @@ namespace LogKit.EditorTools
         public const string UploadKeyVariable = "LOGKIT_UPLOAD_KEY";
         public const string OptionalVariable = "LOGKIT_OPTIONAL";
         public const string AllowLocalhostVariable = "LOGKIT_ALLOW_LOCALHOST";
+        public const string PostHogApiKeyVariable = "LOGKIT_POSTHOG_API_KEY";
+        public const string PostHogHostVariable = "LOGKIT_POSTHOG_HOST";
+        public const string ReleaseBackendVariable = "LOGKIT_RELEASE_BACKEND";
 
         private const string ResourcesFolderName = "Resources";
         private const string FileName = LogKit.LogKitBuildConfig.RESOURCE_NAME + ".json";
@@ -52,8 +55,95 @@ namespace LogKit.EditorTools
             // 이전 빌드의 실패·중단으로 남았을 수 있는 잔류 비밀 파일을 모든 검사보다 먼저 회수한다.
             CleanupConfigAsset();
 
+            bool isDevelopment = IsDevelopmentBuild(report);
+            bool allowLocalhost = Environment.GetEnvironmentVariable(AllowLocalhostVariable) == "1";
+            string releaseBackend = (Environment.GetEnvironmentVariable(ReleaseBackendVariable) ?? string.Empty).Trim().ToLowerInvariant();
+            string posthogKey = (Environment.GetEnvironmentVariable(PostHogApiKeyVariable) ?? string.Empty).Trim();
+            string posthogHost = (Environment.GetEnvironmentVariable(PostHogHostVariable) ?? string.Empty).Trim();
             string url = (Environment.GetEnvironmentVariable(ServerUrlVariable) ?? string.Empty).Trim();
             string key = (Environment.GetEnvironmentVariable(UploadKeyVariable) ?? string.Empty).Trim();
+
+            LogKit.LogKitLocalConfig localConfig = LogKit.LogKitLocalConfig.Load();
+            if (!isDevelopment && releaseBackend.Length == 0 && posthogKey.Length == 0 && url.Length == 0 && key.Length == 0
+                && localConfig != null && !string.IsNullOrWhiteSpace(localConfig.posthogApiKey))
+            {
+                posthogKey = localConfig.posthogApiKey.Trim();
+                if (posthogHost.Length == 0 && !string.IsNullOrWhiteSpace(localConfig.posthogHost))
+                    posthogHost = localConfig.posthogHost.Trim();
+            }
+
+            if (isDevelopment && localConfig != null)
+            {
+                if (url.Length == 0 && !string.IsNullOrWhiteSpace(localConfig.serverUrl))
+                    url = localConfig.serverUrl.Trim();
+                if (key.Length == 0 && !string.IsNullOrWhiteSpace(localConfig.apiKey))
+                    key = localConfig.apiKey.Trim();
+            }
+
+            if (!isDevelopment && (releaseBackend == "disabled" || releaseBackend == "none"))
+            {
+                SetPendingCleanup(true);
+                WriteBuildConfigAsset(new LogKit.LogKitBuildConfig
+                {
+                    serverUrl = string.Empty,
+                    uploadKey = string.Empty,
+                    releaseBackend = "disabled",
+                    posthogHost = string.Empty,
+                    posthogApiKey = string.Empty
+                });
+                Debug.Log("[LogKit] 릴리즈 빌드 텔레메트리를 비활성화했습니다(" + ReleaseBackendVariable + "=" + releaseBackend + ").");
+                return;
+            }
+
+            if (!isDevelopment && (posthogKey.Length > 0 || releaseBackend == "posthog"))
+            {
+                if (posthogKey.Length == 0)
+                {
+                    if (Environment.GetEnvironmentVariable(OptionalVariable) == "1")
+                    {
+                        Debug.LogWarning("[LogKit] " + PostHogApiKeyVariable + "가 없어 릴리즈 PostHog 설정을 건너뜁니다(" + OptionalVariable + "=1).");
+                        return;
+                    }
+
+                    throw new BuildFailedException(
+                        "[LogKit] 릴리즈 빌드 PostHog 환경변수가 없습니다: " + PostHogApiKeyVariable
+                        + ". CI 빌드 변수에 넣거나, Tools > LogKit > 설정 및 상태에 저장하거나, 로컬 빌드라면 " + OptionalVariable + "=1을 설정하세요.");
+                }
+
+                if (!posthogKey.StartsWith("phc_", StringComparison.Ordinal))
+                {
+                    throw new BuildFailedException(
+                        "[LogKit] " + PostHogApiKeyVariable + " 형식이 잘못되었습니다. PostHog Project API Key는 'phc_'로 시작해야 합니다(Personal API Key phx_ 사용 금지).");
+                }
+
+                string effectiveHost = posthogHost.Length == 0 ? LogKit.PostHogClient.DefaultHost : posthogHost;
+                if (!Uri.TryCreate(effectiveHost, UriKind.Absolute, out Uri phUri)
+                    || (phUri.Scheme != Uri.UriSchemeHttps && !(phUri.Scheme == Uri.UriSchemeHttp && allowLocalhost))
+                    || string.IsNullOrEmpty(phUri.Host))
+                {
+                    throw new BuildFailedException(
+                        "[LogKit] " + PostHogHostVariable + " 형식이 잘못되었습니다. https:// 절대 URL을 설정하세요(예: https://us.i.posthog.com).");
+                }
+
+                bool phLocal = phUri.IsLoopback || phUri.Host == "0.0.0.0" || phUri.Host == "[::]";
+                if (phLocal && !allowLocalhost)
+                {
+                    throw new BuildFailedException(
+                        "[LogKit] " + PostHogHostVariable + "가 로컬 주소입니다. 로컬 테스트라면 " + AllowLocalhostVariable + "=1을 설정하세요.");
+                }
+
+                SetPendingCleanup(true);
+                WriteBuildConfigAsset(new LogKit.LogKitBuildConfig
+                {
+                    serverUrl = string.Empty,
+                    uploadKey = string.Empty,
+                    releaseBackend = "posthog",
+                    posthogHost = LogKit.PostHogClient.NormalizeHost(effectiveHost),
+                    posthogApiKey = posthogKey
+                });
+                Debug.Log("[LogKit] 릴리즈 빌드 설정(PostHog)을 넣었습니다: 호스트 " + phUri.Host + ", 프로젝트 토큰 " + posthogKey.Length + "자 (LogKit 내부 서버 주소·키는 제외됨)");
+                return;
+            }
 
             if (url.Length == 0 || key.Length == 0)
             {
@@ -81,21 +171,30 @@ namespace LogKit.EditorTools
             }
 
             bool local = uri.IsLoopback || uri.Host == "0.0.0.0" || uri.Host == "[::]";
-            if (local && Environment.GetEnvironmentVariable(AllowLocalhostVariable) != "1")
+            if (local && !allowLocalhost)
             {
                 throw new BuildFailedException(
                     "[LogKit] " + ServerUrlVariable + "이 로컬 주소입니다. 다른 PC에서 실행될 빌드에 로컬 주소가 들어갑니다. 로컬 테스트라면 " + AllowLocalhostVariable + "=1을 설정하세요.");
             }
 
-            string directory = Path.Combine(Application.dataPath, ResourcesFolderName);
-            string filePath = Path.Combine(directory, FileName);
-            string json = JsonUtility.ToJson(new LogKit.LogKitBuildConfig
+            SetPendingCleanup(true);
+            WriteBuildConfigAsset(new LogKit.LogKitBuildConfig
             {
                 serverUrl = url,
-                uploadKey = key
+                uploadKey = key,
+                releaseBackend = isDevelopment ? string.Empty : "logkit",
+                posthogHost = string.Empty,
+                posthogApiKey = string.Empty
             });
+            Debug.Log("[LogKit] 빌드 설정을 넣었습니다: 서버 " + uri.Host + ":" + uri.Port + ", 업로드 키 " + key.Length + "자");
+        }
 
-            SetPendingCleanup(true);
+        private static void WriteBuildConfigAsset(LogKit.LogKitBuildConfig buildConfig)
+        {
+            string directory = Path.Combine(Application.dataPath, ResourcesFolderName);
+            string filePath = Path.Combine(directory, FileName);
+            string json = JsonUtility.ToJson(buildConfig);
+
             try
             {
                 Directory.CreateDirectory(directory);
@@ -107,8 +206,21 @@ namespace LogKit.EditorTools
                 CleanupConfigAsset();
                 throw;
             }
+        }
 
-            Debug.Log("[LogKit] 빌드 설정을 넣었습니다: 서버 " + uri.Host + ":" + uri.Port + ", 업로드 키 " + key.Length + "자");
+        private static bool IsDevelopmentBuild(BuildReport report)
+        {
+            try
+            {
+                if (report != null)
+                    return (report.summary.options & BuildOptions.Development) != 0;
+            }
+            catch (Exception)
+            {
+                // 계약 테스트 드라이버처럼 생성자를 거치지 않은 BuildReport는 EditorUserBuildSettings로 대체한다.
+            }
+
+            return EditorUserBuildSettings.development;
         }
 
         public void OnPostprocessBuild(BuildReport report)

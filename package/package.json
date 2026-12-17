@@ -1,8 +1,8 @@
 {
   "name": "com.team.logkit",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "displayName": "LogKit",
-  "description": "게임 로그 수집, 로컬 버퍼링, 주기·종료 시 서버 전송 패키지. 수신 서버는 저장소의 server 폴더(ASP.NET Core 8)에서 실행한다.",
+  "description": "개발/에디터 빌드용 LogKit 로그 수집·지표·진단 창과 Steam 릴리스 빌드용 PostHog 배치 전송·에러 트래킹 패키지.",
   "unity": "6000.0",
   "dependencies": {}
 }

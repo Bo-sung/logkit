@@ -12,6 +12,8 @@ namespace LogKit
         public string serverUrl = string.Empty;
         public string apiKey = string.Empty;
         public bool uploadInEditor = true;
+        public string posthogHost = PostHogClient.DefaultHost;
+        public string posthogApiKey = string.Empty;
 
         public static string GetFilePath() =>
             Path.Combine(Directory.GetParent(Application.dataPath).FullName, "UserSettings", "LogKitLocal.json");
