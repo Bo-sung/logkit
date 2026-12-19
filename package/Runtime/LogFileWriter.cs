@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Text;
 
 using UnityEngine;
@@ -20,6 +21,8 @@ namespace LogKit
         private const string CORRUPT_SUFFIX = ".corrupt";
         private const string METRICS_SUFFIX = ".metrics.json";
         private const string PROGRESS_SUFFIX = ".progress.json";
+        private const string SUMMARY_SUFFIX = ".summary.json";
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
         private readonly string _filePath;
         private FileStream _sessionLock;
@@ -29,6 +32,9 @@ namespace LogKit
 
         /// <summary>현재 세션의 지표 파일 전체 경로.</summary>
         public string MetricsFilePath => GetMetricsPathFor(_filePath);
+
+        /// <summary>현재 세션의 로컬 요약 리포트 파일 전체 경로.</summary>
+        public string SummaryFilePath => GetSummaryPathFor(_filePath);
 
         /// <summary>
         /// 작성기를 준비한다.
@@ -112,7 +118,7 @@ namespace LogKit
             string line = JsonUtility.ToJson(header);
             lock (_writeLock)
             {
-                File.WriteAllText(_filePath, line + Environment.NewLine);
+                File.WriteAllText(_filePath, line + Environment.NewLine, Utf8NoBom);
             }
         }
 
@@ -131,7 +137,7 @@ namespace LogKit
 
             lock (_writeLock)
             {
-                File.AppendAllText(_filePath, builder.ToString());
+                File.AppendAllText(_filePath, builder.ToString(), Utf8NoBom);
             }
         }
 
@@ -150,17 +156,65 @@ namespace LogKit
             {
                 string metricsPath = MetricsFilePath;
                 string tempPath = metricsPath + ".tmp";
-                File.WriteAllText(tempPath, JsonUtility.ToJson(snapshot));
-                if (File.Exists(metricsPath))
-                    File.Replace(tempPath, metricsPath, null);
-                else
-                    File.Move(tempPath, metricsPath);
+                try
+                {
+                    File.WriteAllText(tempPath, JsonUtility.ToJson(snapshot), Utf8NoBom);
+                    if (File.Exists(metricsPath))
+                        File.Replace(tempPath, metricsPath, null);
+                    else
+                        File.Move(tempPath, metricsPath);
+                }
+                catch
+                {
+                    TryDeleteFile(tempPath);
+                    throw;
+                }
+            }
+        }
+
+        /// <summary>로컬 전용 세션 요약 리포트({sessionId}.summary.json)를 원자적으로 기록한다.</summary>
+        public void WriteSummaryJson(string summaryJson)
+        {
+            if (string.IsNullOrEmpty(summaryJson))
+                return;
+
+            lock (_writeLock)
+            {
+                string summaryPath = SummaryFilePath;
+                string tempPath = summaryPath + ".tmp";
+                try
+                {
+                    string directory = Path.GetDirectoryName(summaryPath);
+                    if (!string.IsNullOrEmpty(directory))
+                        Directory.CreateDirectory(directory);
+                    File.WriteAllText(tempPath, summaryJson, Utf8NoBom);
+                    if (File.Exists(summaryPath))
+                        File.Replace(tempPath, summaryPath, null);
+                    else
+                        File.Move(tempPath, summaryPath);
+                }
+                catch
+                {
+                    TryDeleteFile(tempPath);
+                    throw;
+                }
             }
         }
 
         /// <summary>
+        /// 세션 헤더에 localOnly=true가 표시되어 있는지 확인한다.
+        /// 로컬 전용 모드에서 생성된 세션은 추후 LogKit 모드로 전환해도 자동 업로드에서 제외된다.
+        /// </summary>
+        public static bool IsLocalOnlySession(string logFilePath)
+        {
+            return SessionFileReader.TryReadHeader(logFilePath, out LogSessionHeader header, out _)
+                && header != null
+                && header.localOnly;
+        }
+
+        /// <summary>
         /// 업로드 대상이 될 수 있는 파일 경로 목록을 반환한다.
-        /// 로그 디렉터리와 현재 세션 ID를 사용하며, 현재 세션 파일을 제외한 남은 세션 파일과 pending 파일을 포함한다.
+        /// 로그 디렉터리와 현재 세션 ID를 사용하며, 현재 세션 파일·잠긴 세션·로컬 전용 세션(localOnly=true)을 제외한다.
         /// </summary>
         public static List<string> GetUploadableFilePaths(string logDirectory, string currentSessionId)
         {
@@ -171,16 +225,22 @@ namespace LogKit
             string currentFileName = currentSessionId + FILE_EXTENSION;
             foreach (string path in Directory.GetFiles(logDirectory, "*" + FILE_EXTENSION))
             {
-                if (Path.GetFileName(path) == currentFileName || IsSessionLocked(path))
+                if (Path.GetFileName(path) == currentFileName || IsSessionLocked(path) || IsLocalOnlySession(path))
                     continue;
                 paths.Add(path);
             }
 
             foreach (string path in Directory.GetFiles(logDirectory, "*" + FILE_EXTENSION + PENDING_SUFFIX))
-                if (Path.GetFileName(path) != currentFileName + PENDING_SUFFIX && !IsSessionLocked(path))
+                if (Path.GetFileName(path) != currentFileName + PENDING_SUFFIX && !IsSessionLocked(path) && !IsLocalOnlySession(path))
                     paths.Add(path);
 
             return paths;
+        }
+
+        /// <summary>로그 파일 경로에 대응하는 로컬 요약 리포트 파일 경로를 돌려준다.</summary>
+        public static string GetSummaryPathFor(string logFilePath)
+        {
+            return GetBasePath(logFilePath) + SUMMARY_SUFFIX;
         }
 
         /// <summary>
@@ -285,11 +345,300 @@ namespace LogKit
             }
         }
 
+        /// <summary>
+        /// 로컬 전용 로그 폴더의 보관 기간(일)과 최대 누적 용량(바이트)을 적용해 오래된 세션부터 자동 정리한다.
+        /// 현재 기록 중인 세션과 다른 프로세스가 잠근 세션은 보호하며, 비정상 종료로 남은 잠금/임시 파일(.lock/.tmp)만
+        /// 안전하게 회수해 기존 크래시 로그 본문(.jsonl/.metrics.json)은 보존한다.
+        /// 디스크·권한 오류가 발생해도 예외를 밖으로 던지지 않는다.
+        /// </summary>
+        public static int PruneLocalLogs(string logDirectory, string currentSessionId, int retentionDays, long maxTotalBytes)
+        {
+            return PruneLocalLogs(logDirectory, currentSessionId, retentionDays, maxTotalBytes, DateTime.UtcNow);
+        }
+
+        internal static int PruneLocalLogs(string logDirectory, string currentSessionId, int retentionDays, long maxTotalBytes, DateTime utcNow)
+        {
+            int deletedFiles = 0;
+            try
+            {
+                if (string.IsNullOrWhiteSpace(logDirectory) || !Directory.Exists(logDirectory))
+                    return 0;
+
+                string currentBase = string.IsNullOrEmpty(currentSessionId)
+                    ? string.Empty
+                    : Path.Combine(logDirectory, currentSessionId);
+
+                string[] allFiles = Directory.GetFiles(logDirectory);
+                if (allFiles.Length == 0)
+                    return 0;
+
+                // 1) 비정상 종료 후 남은 미잠금 .lock / .tmp 잔여 파일만 먼저 정리(로그 본문은 보존).
+                foreach (string path in allFiles)
+                {
+                    if (!path.EndsWith(".lock", StringComparison.OrdinalIgnoreCase)
+                        && !path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    string sessionBase = GetSessionPathForArtifact(path);
+                    if (IsSamePath(sessionBase, currentBase) || IsSessionLocked(sessionBase))
+                        continue;
+
+                    if (TryDeleteFileConfirmed(path))
+                        deletedFiles++;
+                }
+
+                // 2) 남은 파일을 세션 단위로 묶는다.
+                Dictionary<string, SessionGroup> groups = new Dictionary<string, SessionGroup>(StringComparer.OrdinalIgnoreCase);
+                long totalBytes = 0;
+                foreach (string path in Directory.GetFiles(logDirectory))
+                {
+                    long fileSize = SafeFileLength(path);
+                    totalBytes += fileSize;
+
+                    string sessionBase = GetSessionPathForArtifact(path);
+                    if (!groups.TryGetValue(sessionBase, out SessionGroup group))
+                    {
+                        group = new SessionGroup
+                        {
+                            SessionBase = sessionBase,
+                            Protected = IsSamePath(sessionBase, currentBase) || IsSessionLocked(sessionBase),
+                            LastWriteUtc = DateTime.MinValue
+                        };
+                        groups[sessionBase] = group;
+                    }
+
+                    group.Files.Add(path);
+                    group.TotalBytes += fileSize;
+                    DateTime mtime = SafeLastWriteTimeUtc(path);
+                    if (mtime > group.LastWriteUtc)
+                        group.LastWriteUtc = mtime;
+                }
+
+                // 3) 보관 기간 초과 세션부터 삭제.
+                if (retentionDays > 0)
+                {
+                    DateTime threshold = utcNow.AddDays(-retentionDays);
+                    foreach (SessionGroup group in groups.Values)
+                    {
+                        if (group.Protected || group.Deleted || group.LastWriteUtc >= threshold)
+                            continue;
+                        deletedFiles += DeleteSessionGroup(group, ref totalBytes);
+                    }
+                }
+
+                // 4) 총 누적 용량 초과 시 오래된 미보호 세션부터 삭제.
+                if (maxTotalBytes > 0 && totalBytes > maxTotalBytes)
+                {
+                    List<SessionGroup> candidates = new List<SessionGroup>();
+                    foreach (SessionGroup group in groups.Values)
+                    {
+                        if (!group.Protected && !group.Deleted)
+                            candidates.Add(group);
+                    }
+                    candidates.Sort((a, b) => a.LastWriteUtc.CompareTo(b.LastWriteUtc));
+
+                    for (int i = 0; i < candidates.Count && totalBytes > maxTotalBytes; i++)
+                    {
+                        deletedFiles += DeleteSessionGroup(candidates[i], ref totalBytes);
+                    }
+                }
+            }
+            catch
+            {
+                // 디스크 접근·권한 오류로 게임 진행을 방해하지 않는다.
+            }
+            return deletedFiles;
+        }
+
+        /// <summary>
+        /// 최근 세션의 로컬 로그(.jsonl·.metrics.json·.summary.json)를 단일 ZIP 파일로 묶어 사용자 제보용으로 내보낸다.
+        /// 공유 읽기 모드로 열어 현재 기록 중인 세션도 안전하게 포함하며, 외부 전송은 수행하지 않는다.
+        /// </summary>
+        public static string ExportSessionLogsZip(string logDirectory, string destinationZipPath, int maxRecentSessions = 5)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(logDirectory) || !Directory.Exists(logDirectory) || string.IsNullOrWhiteSpace(destinationZipPath))
+                    return string.Empty;
+
+                Dictionary<string, SessionGroup> groups = new Dictionary<string, SessionGroup>(StringComparer.OrdinalIgnoreCase);
+                foreach (string path in Directory.GetFiles(logDirectory))
+                {
+                    if (!IsExportableLogArtifact(path))
+                        continue;
+
+                    string sessionBase = GetSessionPathForArtifact(path);
+                    if (!groups.TryGetValue(sessionBase, out SessionGroup group))
+                    {
+                        group = new SessionGroup { SessionBase = sessionBase, LastWriteUtc = DateTime.MinValue };
+                        groups[sessionBase] = group;
+                    }
+                    group.Files.Add(path);
+                    DateTime mtime = SafeLastWriteTimeUtc(path);
+                    if (mtime > group.LastWriteUtc)
+                        group.LastWriteUtc = mtime;
+                }
+
+                if (groups.Count == 0)
+                    return string.Empty;
+
+                List<SessionGroup> ordered = new List<SessionGroup>(groups.Values);
+                ordered.Sort((a, b) => b.LastWriteUtc.CompareTo(a.LastWriteUtc));
+                int takeCount = maxRecentSessions > 0 ? Math.Min(maxRecentSessions, ordered.Count) : ordered.Count;
+
+                string destDir = Path.GetDirectoryName(destinationZipPath);
+                if (!string.IsNullOrEmpty(destDir))
+                    Directory.CreateDirectory(destDir);
+
+                string tempZip = destinationZipPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    int addedEntries = 0;
+                    using (FileStream zipStream = new FileStream(tempZip, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+                    using (ZipArchive archive = new ZipArchive(zipStream, ZipArchiveMode.Create))
+                    {
+                        for (int i = 0; i < takeCount; i++)
+                        {
+                            SessionGroup group = ordered[i];
+                            group.Files.Sort(StringComparer.OrdinalIgnoreCase);
+                            foreach (string filePath in group.Files)
+                            {
+                                try
+                                {
+                                    using (FileStream source = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                                    {
+                                        ZipArchiveEntry entry = archive.CreateEntry(Path.GetFileName(filePath), System.IO.Compression.CompressionLevel.Optimal);
+                                        using (Stream entryStream = entry.Open())
+                                        {
+                                            source.CopyTo(entryStream);
+                                        }
+                                        addedEntries++;
+                                    }
+                                }
+                                catch
+                                {
+                                    // 개별 파일 읽기 실패 시 나머지 세션 파일은 계속 포함한다.
+                                }
+                            }
+                        }
+                    }
+
+                    if (addedEntries == 0)
+                    {
+                        TryDeleteFile(tempZip);
+                        return string.Empty;
+                    }
+
+                    if (File.Exists(destinationZipPath))
+                        File.Replace(tempZip, destinationZipPath, null);
+                    else
+                        File.Move(tempZip, destinationZipPath);
+
+                    return destinationZipPath;
+                }
+                catch
+                {
+                    TryDeleteFile(tempZip);
+                    return string.Empty;
+                }
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private sealed class SessionGroup
+        {
+            public string SessionBase;
+            public bool Protected;
+            public bool Deleted;
+            public DateTime LastWriteUtc;
+            public long TotalBytes;
+            public readonly List<string> Files = new List<string>();
+        }
+
+        private static int DeleteSessionGroup(SessionGroup group, ref long totalBytes)
+        {
+            int count = 0;
+            group.Deleted = true;
+            foreach (string file in group.Files)
+            {
+                long size = SafeFileLength(file);
+                if (TryDeleteFileConfirmed(file))
+                {
+                    count++;
+                    totalBytes = Math.Max(0, totalBytes - size);
+                }
+            }
+            return count;
+        }
+
+        private static bool IsExportableLogArtifact(string path)
+        {
+            return path.EndsWith(FILE_EXTENSION, StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(METRICS_SUFFIX, StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(SUMMARY_SUFFIX, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsSamePath(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b))
+                return false;
+            try
+            {
+                return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        private static long SafeFileLength(string path)
+        {
+            try { return new FileInfo(path).Length; }
+            catch { return 0; }
+        }
+
+        private static DateTime SafeLastWriteTimeUtc(string path)
+        {
+            try { return File.GetLastWriteTimeUtc(path); }
+            catch { return DateTime.UtcNow; }
+        }
+
+        private static bool TryDeleteFileConfirmed(string filePath)
+        {
+            try
+            {
+                if (!File.Exists(filePath))
+                    return false;
+                File.Delete(filePath);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static string GetSessionPathForArtifact(string path)
         {
-            foreach (string suffix in new[] { ".tmp", CORRUPT_SUFFIX, PENDING_SUFFIX, METRICS_SUFFIX, PROGRESS_SUFFIX, ".lock" })
-                if (path.EndsWith(suffix, StringComparison.Ordinal))
-                    path = path.Substring(0, path.Length - suffix.Length);
+            string[] suffixes = { ".tmp", CORRUPT_SUFFIX, PENDING_SUFFIX, METRICS_SUFFIX, PROGRESS_SUFFIX, SUMMARY_SUFFIX, ".lock", FILE_EXTENSION };
+            bool stripped = true;
+            while (stripped)
+            {
+                stripped = false;
+                for (int i = 0; i < suffixes.Length; i++)
+                {
+                    if (path.EndsWith(suffixes[i], StringComparison.OrdinalIgnoreCase))
+                    {
+                        path = path.Substring(0, path.Length - suffixes[i].Length);
+                        stripped = true;
+                        break;
+                    }
+                }
+            }
             return path;
         }
 

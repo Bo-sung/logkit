@@ -20,8 +20,21 @@ namespace LogKit.EditorTools
         private const double HealthTimeoutSeconds = 3;
         private const int FlushTimeoutMilliseconds = 3000;
 
+        private static readonly string[] ReleaseBackendValues = { "", "local", "posthog", "disabled", "logkit" };
+        private static readonly string[] ReleaseBackendLabels =
+        {
+            "자동 (환경변수 / PostHog)",
+            "Local (로컬 전용 · 외부 전송 없음)",
+            "PostHog (릴리스 텔레메트리)",
+            "Disabled (완전 비활성화)",
+            "LogKit (사내 서버)"
+        };
+
         [SerializeField] private string _serverUrl = string.Empty;
         [SerializeField] private bool _uploadInEditor = true;
+        [SerializeField] private string _releaseBackend = string.Empty;
+        [SerializeField] private int _localRetentionDays = 7;
+        [SerializeField] private int _localMaxSizeMegabytes = 100;
         [SerializeField] private string _posthogHost = PostHogClient.DefaultHost;
 
         // 키와 붙여넣은 인계 원문은 직렬화하지 않아 윈도우 레이아웃·에디터 저장소에 남기지 않는다.
@@ -117,6 +130,9 @@ namespace LogKit.EditorTools
                 _serverUrl = config.serverUrl ?? string.Empty;
                 _apiKey = config.apiKey ?? string.Empty;
                 _uploadInEditor = config.uploadInEditor;
+                _releaseBackend = (config.releaseBackend ?? string.Empty).Trim().ToLowerInvariant();
+                _localRetentionDays = config.localRetentionDays > 0 ? config.localRetentionDays : 7;
+                _localMaxSizeMegabytes = config.localMaxSizeMegabytes > 0 ? config.localMaxSizeMegabytes : 100;
                 _posthogHost = string.IsNullOrWhiteSpace(config.posthogHost) ? PostHogClient.DefaultHost : config.posthogHost;
                 _posthogApiKey = config.posthogApiKey ?? string.Empty;
             }
@@ -125,6 +141,9 @@ namespace LogKit.EditorTools
                 _serverUrl = string.Empty;
                 _apiKey = string.Empty;
                 _uploadInEditor = true;
+                _releaseBackend = string.Empty;
+                _localRetentionDays = 7;
+                _localMaxSizeMegabytes = 100;
                 _posthogHost = PostHogClient.DefaultHost;
                 _posthogApiKey = string.Empty;
             }
@@ -157,14 +176,42 @@ namespace LogKit.EditorTools
             }
 
             EditorGUILayout.Space();
-            EditorGUILayout.LabelField("릴리스 빌드 (PostHog)", EditorStyles.boldLabel);
-            _posthogHost = EditorGUILayout.TextField(new GUIContent("PostHog 호스트", "기본 https://us.i.posthog.com (EU 클라우드는 https://eu.i.posthog.com)."), _posthogHost);
-            DrawPostHogKeyField();
-            if (!string.IsNullOrWhiteSpace(_posthogApiKey) && !_posthogApiKey.Trim().StartsWith("phc_", StringComparison.Ordinal))
+            EditorGUILayout.LabelField("릴리스 빌드 설정", EditorStyles.boldLabel);
+            int backendIndex = Math.Max(0, Array.IndexOf(ReleaseBackendValues, _releaseBackend ?? string.Empty));
+            int nextIndex = EditorGUILayout.Popup(
+                new GUIContent("릴리스 백엔드", "CI 환경변수(LOGKIT_RELEASE_BACKEND)가 없을 때 로컬 릴리스 빌드에 적용할 백엔드입니다."),
+                backendIndex,
+                ReleaseBackendLabels);
+            _releaseBackend = ReleaseBackendValues[nextIndex];
+
+            if (_releaseBackend == "local")
             {
-                EditorGUILayout.HelpBox("PostHog Project API 키는 'phc_'로 시작해야 합니다(Personal API Key phx_ 사용 금지).", MessageType.Warning);
+                _localRetentionDays = Math.Max(1, EditorGUILayout.IntField(
+                    new GUIContent("로컬 로그 보관 기간 (일)", "지정한 일수가 지난 이전 로컬 세션을 자동 정리합니다(기본 7일)."),
+                    _localRetentionDays));
+                _localMaxSizeMegabytes = Math.Max(1, EditorGUILayout.IntField(
+                    new GUIContent("로컬 로그 최대 용량 (MB)", "누적 용량 초과 시 오래된 세션부터 자동 정리합니다(기본 100MB)."),
+                    _localMaxSizeMegabytes));
+                EditorGUILayout.HelpBox(
+                    "Local 전용 모드: 외부 통신 0건, 서버 주소·인증 키를 빌드에 포함하지 않으며 " +
+                    "Application.persistentDataPath/Logs/Local 에 JSONL·지표·요약 리포트를 저장합니다. " +
+                    "CI에서는 LOGKIT_RELEASE_BACKEND=local 환경변수 하나로 동일하게 빌드할 수 있습니다.",
+                    MessageType.Info);
             }
-            EditorGUILayout.HelpBox("릴리스 빌드 시 CI 환경변수(LOGKIT_POSTHOG_API_KEY)가 없으면 여기에 저장된 PostHog 설정이 자동 주입됩니다.", MessageType.None);
+            else if (_releaseBackend == "disabled")
+            {
+                EditorGUILayout.HelpBox("Disabled 모드: 릴리스 빌드에서 로컬 저장과 외부 전송을 모두 비활성화합니다.", MessageType.None);
+            }
+            else
+            {
+                _posthogHost = EditorGUILayout.TextField(new GUIContent("PostHog 호스트", "기본 https://us.i.posthog.com (EU 클라우드는 https://eu.i.posthog.com)."), _posthogHost);
+                DrawPostHogKeyField();
+                if (!string.IsNullOrWhiteSpace(_posthogApiKey) && !_posthogApiKey.Trim().StartsWith("phc_", StringComparison.Ordinal))
+                {
+                    EditorGUILayout.HelpBox("PostHog Project API 키는 'phc_'로 시작해야 합니다(Personal API Key phx_ 사용 금지).", MessageType.Warning);
+                }
+                EditorGUILayout.HelpBox("릴리스 빌드 시 CI 환경변수(LOGKIT_POSTHOG_API_KEY / LOGKIT_RELEASE_BACKEND)가 없으면 여기에 저장된 설정이 자동 주입됩니다.", MessageType.None);
+            }
 
             EditorGUILayout.Space();
             EditorGUILayout.BeginHorizontal();
@@ -277,6 +324,9 @@ namespace LogKit.EditorTools
                     serverUrl = (_serverUrl ?? string.Empty).Trim(),
                     apiKey = _apiKey ?? string.Empty,
                     uploadInEditor = _uploadInEditor,
+                    releaseBackend = (_releaseBackend ?? string.Empty).Trim().ToLowerInvariant(),
+                    localRetentionDays = Math.Max(1, _localRetentionDays),
+                    localMaxSizeMegabytes = Math.Max(1, _localMaxSizeMegabytes),
                     posthogHost = string.IsNullOrWhiteSpace(_posthogHost) ? PostHogClient.DefaultHost : _posthogHost.Trim(),
                     posthogApiKey = (_posthogApiKey ?? string.Empty).Trim(),
                 });
@@ -306,6 +356,9 @@ namespace LogKit.EditorTools
 
             _serverUrl = string.Empty;
             _apiKey = string.Empty;
+            _releaseBackend = string.Empty;
+            _localRetentionDays = 7;
+            _localMaxSizeMegabytes = 100;
             _posthogHost = PostHogClient.DefaultHost;
             _posthogApiKey = string.Empty;
             _handoffText = string.Empty;
@@ -363,6 +416,9 @@ namespace LogKit.EditorTools
                         serverUrl = _serverUrl ?? string.Empty,
                         apiKey = _apiKey ?? string.Empty,
                         uploadInEditor = _uploadInEditor,
+                        releaseBackend = (_releaseBackend ?? string.Empty).Trim().ToLowerInvariant(),
+                        localRetentionDays = Math.Max(1, _localRetentionDays),
+                        localMaxSizeMegabytes = Math.Max(1, _localMaxSizeMegabytes),
                         posthogHost = string.IsNullOrWhiteSpace(_posthogHost) ? PostHogClient.DefaultHost : _posthogHost.Trim(),
                         posthogApiKey = (_posthogApiKey ?? string.Empty).Trim(),
                     });
@@ -391,6 +447,7 @@ namespace LogKit.EditorTools
             Labeled("상태", Application.isPlaying
                 ? (snapshot.isInitialized ? "실행 중" : "실행 중 (LogKit 초기화 전)")
                 : "대기 (Play Mode 아님)");
+            Labeled("활성 백엔드", string.IsNullOrEmpty(snapshot.activeBackend) ? "-" : snapshot.activeBackend);
             Labeled("세션 ID", string.IsNullOrEmpty(snapshot.sessionId) ? "-" : snapshot.sessionId);
             Labeled("서버 URL", DescribeUrl(snapshot.serverUrl));
             Labeled("설정 출처", string.IsNullOrEmpty(snapshot.configSource) ? "-" : snapshot.configSource);
@@ -415,6 +472,13 @@ namespace LogKit.EditorTools
                 OpenLogFolder(snapshot.logDirectory);
             }
 
+            if (GUILayout.Button(new GUIContent("로컬 로그 ZIP 내보내기", "최근 로컬 로그(.jsonl·.metrics.json·.summary.json)를 제보용 ZIP으로 묶어 저장합니다."), GUILayout.MinWidth(150)))
+            {
+                ExportLocalLogsZip();
+            }
+
+            EditorGUILayout.EndHorizontal();
+
             using (new EditorGUI.DisabledScope(!TryAbsoluteUrl(CurrentServerUrl(), out _)))
             {
                 if (GUILayout.Button(new GUIContent("GM 툴 브라우저 열기", "서버의 /dashboard 대시보드를 브라우저에서 엽니다."), GUILayout.MinWidth(150)))
@@ -422,8 +486,6 @@ namespace LogKit.EditorTools
                     OpenDashboard();
                 }
             }
-
-            EditorGUILayout.EndHorizontal();
         }
 
         /// <summary>Play Mode에서만 동작하는 버튼(즉시 전송·테스트 로그).</summary>
@@ -465,6 +527,19 @@ namespace LogKit.EditorTools
 
             EditorUtility.RevealInFinder(folder);
             Say("로그 폴더를 열었습니다: " + folder, MessageType.None);
+        }
+
+        private void ExportLocalLogsZip()
+        {
+            string zipPath = GameLogger.ExportLocalLogs();
+            if (string.IsNullOrEmpty(zipPath))
+            {
+                Say("내보낼 로컬 로그가 없습니다.", MessageType.Warning);
+                return;
+            }
+
+            EditorUtility.RevealInFinder(zipPath);
+            Say("로컬 로그 ZIP을 생성했습니다: " + zipPath, MessageType.Info);
         }
 
         /// <summary>현재 서버 주소에서 GM 툴(/dashboard) 주소를 짝 지어 브라우저로 연다. 절대 주소일 때만 동작한다.</summary>

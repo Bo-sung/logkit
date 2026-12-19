@@ -46,6 +46,7 @@ namespace LogKit
         private long _offset;
         private int _nextPart;
         private bool _loaded;
+        private bool _localOnlyBlocked;
         private volatile bool _closed;
 
         public string FilePath => _filePath;
@@ -72,13 +73,13 @@ namespace LogKit
             statusCode = 0;
             lock (_shipLock)
             {
-                if (_closed) return ShipResult.NotReady;
+                if (_closed || _localOnlyBlocked) return ShipResult.NotReady;
                 if (uploader == null)
                     return ShipResult.Failed;
                 if (!File.Exists(_filePath))
                     return ShipResult.NotReady;
                 if (!_loaded && !TryLoad())
-                    return final ? ShipResult.Rejected : ShipResult.NotReady;
+                    return _localOnlyBlocked ? ShipResult.NotReady : (final ? ShipResult.Rejected : ShipResult.NotReady);
 
                 bool hasMetrics = TryReadMetrics(out MetricSample[] metrics);
                 while (true)
@@ -164,6 +165,11 @@ namespace LogKit
         {
             if (!SessionFileReader.TryReadHeader(_filePath, out LogSessionHeader header, out long headerBytes))
                 return false;
+            if (header.localOnly)
+            {
+                _localOnlyBlocked = true;
+                return false;
+            }
 
             _header = header;
             _offset = headerBytes;

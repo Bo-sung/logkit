@@ -7,7 +7,7 @@
 Package Manager → `Add package from git URL`:
 
 ```
-https://github.com/Bo-sung/logkit.git?path=package#v0.8.2
+https://github.com/Bo-sung/logkit.git?path=package#v0.9.0
 ```
 
 ## 사용법
@@ -84,6 +84,11 @@ log.Info("보스 격파");
 GameLogger.Info("Run", "런 종료", payloadObj);
 GameLogger.Warn("System", "메모리 부족", payloadObj);
 GameLogger.Error("Combat", "예외 발생", payloadObj);
+
+// 릴리스 로컬 전용(Local) 모드 보관·진단 설정 및 사용자 제보용 내보내기 (외부 전송 없음)
+GameLogger.ConfigureLocal(retentionDays: 7, maxSizeMegabytes: 100);
+string zipPath = GameLogger.ExportLocalLogs(); // Application.persistentDataPath/Logs/Exports/*.zip
+GameLogger.OpenLocalLogFolder();
 ```
 
 ## Unity 6 개발 환경 지원
@@ -98,9 +103,14 @@ GameLogger.Error("Combat", "예외 발생", payloadObj);
 
 | 환경변수 | 값 | 비고 |
 | --- | --- | --- |
-| `LOGKIT_SERVER_URL` | `http://<로그 서버 IP>:5000/api/logs` | 필수. localhost 금지 |
-| `LOGKIT_UPLOAD_KEY` | 프로젝트 업로드 키 | 필수. CI에서는 **비밀값**으로 저장 |
+| `LOGKIT_RELEASE_BACKEND` | `local` \| `disabled` \| `posthog` \| `logkit` | 릴리스 빌드 전용. `local` 단독 설정 시 서버 주소·키 없이 외부 통신 0건 로컬 전용 진단 빌드를 생성(0.9.0+) |
+| `LOGKIT_LOCAL_RETENTION_DAYS` | 양의 정수 (기본 `7`) | 선택. `local` 모드 로그 최대 보관 일수 |
+| `LOGKIT_LOCAL_MAX_SIZE_MB` | 양의 정수 (기본 `100`) | 선택. `local` 모드 로그 최대 누적 용량(MB) |
+| `LOGKIT_SERVER_URL` | `http://<로그 서버 IP>:5000/api/logs` | 개발 빌드·릴리스 `logkit` 모드 필수. localhost 금지 |
+| `LOGKIT_UPLOAD_KEY` | 프로젝트 업로드 키 | 개발 빌드·릴리스 `logkit` 모드 필수. CI에서는 **비밀값**으로 저장 |
+| `LOGKIT_POSTHOG_API_KEY` | `phc_...` | 릴리스 `posthog` 모드 필수(Personal Key `phx_` 금지) |
 
+- 릴리스 `local` 모드는 `Application.persistentDataPath/Logs/Local/`에 `localOnly: true` 헤더와 함께 JSONL·`metrics.json`·`summary.json`을 저장하며, 실행 환경·구간 성능 집계와 민감정보 마스킹을 자동 수행한다. 추후 `logkit` 모드로 업데이트해도 로컬 전용 로그는 자동 업로드되지 않으며, 사용자 외부 텔레메트리 동의 상태(`SetTelemetryEnabled`)와 무관하게 로컬 진단 기록이 유지된다.
 - 개발 플레이어에서 로컬 로그만 남기려면 빌드 시 `LOGKIT_DEVELOPMENT_UPLOAD=disabled`를 지정합니다(0.8.2+). 서버 주소·키를 넣지 않으며 Inspector나 `Configure` 값이 있어도 업로드하지 않습니다. 에디터 플레이 모드와 릴리스 설정에는 영향이 없습니다.
 - 두 값이 없으면 빌드가 실패합니다. 로컬에서 빌드할 때만 `LOGKIT_OPTIONAL=1`로 건너뛸 수 있습니다.
 - localhost 주소는 `LOGKIT_ALLOW_LOCALHOST=1`일 때만 허용합니다.

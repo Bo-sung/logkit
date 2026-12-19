@@ -28,14 +28,6 @@ namespace LogKit
         private const int MaxMessageChars = 1000;
         private const int MaxStackFrames = 32;
 
-        // Windows(C:\Users\<name>\, C:/Users/<name>/) 및 macOS/Linux(/Users/<name>/, /home/<name>/) 사용자명 경로를 마스킹한다.
-        private static readonly Regex WindowsUserPathRegex = new Regex(
-            @"(?i)([A-Za-z]:[\\/]+Users[\\/]+)([^\\/\r\n""']+)",
-            RegexOptions.Compiled);
-        private static readonly Regex UnixUserPathRegex = new Regex(
-            @"(/(?:Users|home)/)([^/\r\n""']+)",
-            RegexOptions.Compiled);
-
         // Unity 스택 프레임 예: "Foo.Bar.Baz (System.Int32 x) (at Assets/Scripts/Foo.cs:42)"
         private static readonly Regex UnityFrameAtRegex = new Regex(
             @"^\s*(?:at\s+)?(?<func>.+?)\s*\(at\s+(?<file>.+?):(?<line>\d+)\)\s*$",
@@ -548,15 +540,7 @@ namespace LogKit
             return sb.ToString();
         }
 
-        internal static string ScrubPiiPaths(string text)
-        {
-            if (string.IsNullOrEmpty(text))
-                return string.Empty;
-
-            string scrubbed = WindowsUserPathRegex.Replace(text, "$1<redacted>");
-            scrubbed = UnixUserPathRegex.Replace(scrubbed, "$1<redacted>");
-            return scrubbed;
-        }
+        internal static string ScrubPiiPaths(string text) => LogSanitizer.ScrubPiiPaths(text);
 
         internal readonly struct StackFrameInfo
         {

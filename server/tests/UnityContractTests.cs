@@ -40,7 +40,7 @@ public sealed class UnityContractTests
     private const string ProbeFile = "BuildFailureProbe.cs";
 
     /// <summary>드라이버가 항목을 하나도 실행하지 않고 끝나는 사고를 잡기 위한 최소 검사 수.</summary>
-    private const int MinimumDriverChecks = 78;
+    private const int MinimumDriverChecks = 95;
 
     private const int DefaultTimeoutSeconds = 1500;
 
@@ -321,6 +321,44 @@ public sealed class UnityContractTests
         }
     }
 
+    [Fact]
+    public void LocalOnlyReleaseContracts_KeepNoUploadRetentionDiagnosticsAndSanitizer()
+    {
+        string logger = Read("package/Runtime/GameLogger.cs");
+        string writer = Read("package/Runtime/LogFileWriter.cs");
+        string shipper = Read("package/Runtime/LogShipper.cs");
+        string step = Read("package/Editor/LogKitBuildStep.cs");
+        string sanitizer = Read("package/Runtime/LogSanitizer.cs");
+        string diagnostics = Read("package/Runtime/LogKitDiagnostics.cs");
+        string extensions = Read("package/Runtime/GameLoggerExtensions.cs");
+
+        Assert.Contains("Local = 3", extensions, StringComparison.Ordinal);
+        Assert.Contains("public static void ConfigureLocal(", logger, StringComparison.Ordinal);
+        Assert.Contains("public static string ExportLocalLogs(", logger, StringComparison.Ordinal);
+        Assert.Contains("public static string GetLocalLogDirectory()", logger, StringComparison.Ordinal);
+        Assert.Contains("if (_releaseBackend == TelemetryBackend.Local)", logger, StringComparison.Ordinal);
+        Assert.Contains("PruneLocalLogs", writer, StringComparison.Ordinal);
+        Assert.Contains("IsLocalOnlySession", writer, StringComparison.Ordinal);
+        Assert.Contains("ExportSessionLogsZip", writer, StringComparison.Ordinal);
+        Assert.Contains("if (header.localOnly)", shipper, StringComparison.Ordinal);
+        Assert.Contains("LOGKIT_LOCAL_RETENTION_DAYS", step, StringComparison.Ordinal);
+        Assert.Contains("LOGKIT_LOCAL_MAX_SIZE_MB", step, StringComparison.Ordinal);
+        Assert.Contains("releaseBackend == \"local\"", step, StringComparison.Ordinal);
+        Assert.Contains("ScrubSensitiveData", sanitizer, StringComparison.Ordinal);
+        Assert.Contains("CollectEnvironmentSnapshot", diagnostics, StringComparison.Ordinal);
+        Assert.Contains("BuildLocalSummaryReportJson", diagnostics, StringComparison.Ordinal);
+
+        // 개인 식별 기기명/기기 고유 ID는 수집하지 않는다.
+        Assert.DoesNotContain("SystemInfo.deviceName", diagnostics, StringComparison.Ordinal);
+        Assert.DoesNotContain("SystemInfo.deviceUniqueIdentifier", diagnostics, StringComparison.Ordinal);
+
+        foreach (string token in ProductionStrings())
+        {
+            Assert.DoesNotContain(token, sanitizer, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(token, diagnostics, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
     /// <summary>Unity 쪽 소스와 계약 드라이버에 운영 키·프로젝트 별명이 그대로 들어가지 않는지 확인한다.</summary>
     [Fact]
     public void UnitySideSources_DoNotReuseProductionStrings()
@@ -332,6 +370,8 @@ public sealed class UnityContractTests
             "package/Editor/LogKitBuildStep.cs",
             "package/Editor/MapTopViewCapture.cs",
             "package/Runtime/GameLogger.cs",
+            "package/Runtime/LogSanitizer.cs",
+            "package/Runtime/LogKitDiagnostics.cs",
             "package/package.json",
         };
 

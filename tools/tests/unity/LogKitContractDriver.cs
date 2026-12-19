@@ -18,6 +18,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.Serialization;
 using System.Text;
@@ -938,6 +939,108 @@ public static class LogKitContractDriver
                 InvokeHook(postprocess, step, buildReport);
             }
 
+            string retDaysVar = ConstString(stepType, "LocalRetentionDaysVariable");
+            string maxMbVar = ConstString(stepType, "LocalMaxSizeMbVariable");
+
+            // 릴리스 Local 전용 모드: LOGKIT_RELEASE_BACKEND=local 단독 설정 시 비밀 없이 성공
+            EditorUserBuildSettings.development = false;
+            ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
+            ClearBuildEnvironment(phKeyVar, phHostVar, relBackendVar, null);
+            ClearBuildEnvironment(retDaysVar, maxMbVar, null, null);
+            Environment.SetEnvironmentVariable(relBackendVar, "local");
+            Exception localAloneOk = InvokeHook(preprocess, step, buildReport);
+            string laJson = File.Exists(configPath) ? File.ReadAllText(configPath) : string.Empty;
+            object laLoaded = string.IsNullOrEmpty(laJson) ? null : JsonUtility.FromJson(laJson, configType);
+            Record("buildStep.releaseLocalAloneWritesNoSecrets",
+                localAloneOk == null && laLoaded != null
+                && ReadStringField(laLoaded, "releaseBackend") == "local"
+                && string.IsNullOrEmpty(ReadStringField(laLoaded, "serverUrl"))
+                && string.IsNullOrEmpty(ReadStringField(laLoaded, "uploadKey"))
+                && string.IsNullOrEmpty(ReadStringField(laLoaded, "posthogHost"))
+                && string.IsNullOrEmpty(ReadStringField(laLoaded, "posthogApiKey")),
+                localAloneOk != null ? Describe(localAloneOk) : "backend=" + ReadStringField(laLoaded, "releaseBackend"));
+            InvokeHook(postprocess, step, buildReport);
+
+            // 릴리스 Local 전용 모드: 다른 URL/키가 환경변수에 함께 있어도 모두 제외하고 보관 설정만 기록
+            Environment.SetEnvironmentVariable(relBackendVar, "local");
+            Environment.SetEnvironmentVariable(urlVariable, remoteUrl);
+            Environment.SetEnvironmentVariable(keyVariable, _probeKey);
+            Environment.SetEnvironmentVariable(phKeyVar, "phc_contract_test_token_12345");
+            Environment.SetEnvironmentVariable(phHostVar, "https://eu.i.posthog.com");
+            Environment.SetEnvironmentVariable(retDaysVar, "14");
+            Environment.SetEnvironmentVariable(maxMbVar, "250");
+            Exception localStripOk = InvokeHook(preprocess, step, buildReport);
+            string lsJson = File.Exists(configPath) ? File.ReadAllText(configPath) : string.Empty;
+            object lsLoaded = string.IsNullOrEmpty(lsJson) ? null : JsonUtility.FromJson(lsJson, configType);
+            Record("buildStep.releaseLocalStripsExistingSecretsAndReadsRetention",
+                localStripOk == null && lsLoaded != null
+                && ReadStringField(lsLoaded, "releaseBackend") == "local"
+                && string.IsNullOrEmpty(ReadStringField(lsLoaded, "serverUrl"))
+                && string.IsNullOrEmpty(ReadStringField(lsLoaded, "uploadKey"))
+                && string.IsNullOrEmpty(ReadStringField(lsLoaded, "posthogApiKey"))
+                && Equals(configType.GetField("localRetentionDays")?.GetValue(lsLoaded), 14)
+                && Equals(configType.GetField("localMaxSizeMegabytes")?.GetValue(lsLoaded), 250),
+                localStripOk != null ? Describe(localStripOk) : "retention=" + configType.GetField("localRetentionDays")?.GetValue(lsLoaded));
+            InvokeHook(postprocess, step, buildReport);
+
+            // 개발 빌드는 LOGKIT_RELEASE_BACKEND=local 이 있어도 기존 LogKit 개발 설정을 유지
+            EditorUserBuildSettings.development = true;
+            Exception devUnaffected = InvokeHook(preprocess, step, buildReport);
+            string duJson = File.Exists(configPath) ? File.ReadAllText(configPath) : string.Empty;
+            object duLoaded = string.IsNullOrEmpty(duJson) ? null : JsonUtility.FromJson(duJson, configType);
+            Record("buildStep.releaseLocalDoesNotAffectDevelopmentBuild",
+                devUnaffected == null && duLoaded != null
+                && ReadStringField(duLoaded, "serverUrl") == remoteUrl
+                && ReadStringField(duLoaded, "uploadKey") == _probeKey
+                && string.IsNullOrEmpty(ReadStringField(duLoaded, "releaseBackend")),
+                devUnaffected != null ? Describe(devUnaffected) : "hasUrl=" + !string.IsNullOrEmpty(ReadStringField(duLoaded, "serverUrl")));
+            InvokeHook(postprocess, step, buildReport);
+
+            // 잘못된 LOGKIT_RELEASE_BACKEND 오타는 릴리스 빌드 실패로 차단
+            EditorUserBuildSettings.development = false;
+            ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
+            ClearBuildEnvironment(phKeyVar, phHostVar, relBackendVar, null);
+            ClearBuildEnvironment(retDaysVar, maxMbVar, null, null);
+            Environment.SetEnvironmentVariable(relBackendVar, "invalid_typo");
+            Exception badBackend = InvokeHook(preprocess, step, buildReport);
+            Record("buildStep.releaseRejectsInvalidBackendName",
+                badBackend != null && NameOf(badBackend) == "BuildFailedException" && CountResidue(assetsFolder, resourceName) == 0,
+                badBackend == null ? "accepted invalid backend" : "type=" + NameOf(badBackend));
+
+            // UserSettings/LogKitLocal.json 에서 releaseBackend=local 폴백 동작
+            ClearBuildEnvironment(phKeyVar, phHostVar, relBackendVar, null);
+            LogKitLocalConfig.Save(new LogKitLocalConfig
+            {
+                serverUrl = remoteUrl,
+                apiKey = _probeKey,
+                uploadInEditor = true,
+                releaseBackend = "local",
+                localRetentionDays = 10,
+                localMaxSizeMegabytes = 50,
+                posthogApiKey = "phc_should_not_be_injected"
+            });
+            try
+            {
+                Exception cfgLocalOk = InvokeHook(preprocess, step, buildReport);
+                string clJson = File.Exists(configPath) ? File.ReadAllText(configPath) : string.Empty;
+                object clLoaded = string.IsNullOrEmpty(clJson) ? null : JsonUtility.FromJson(clJson, configType);
+                Record("buildStep.localConfigReleaseUsesLocalBackend",
+                    cfgLocalOk == null && clLoaded != null
+                    && ReadStringField(clLoaded, "releaseBackend") == "local"
+                    && string.IsNullOrEmpty(ReadStringField(clLoaded, "serverUrl"))
+                    && string.IsNullOrEmpty(ReadStringField(clLoaded, "uploadKey"))
+                    && string.IsNullOrEmpty(ReadStringField(clLoaded, "posthogApiKey"))
+                    && Equals(configType.GetField("localRetentionDays")?.GetValue(clLoaded), 10)
+                    && Equals(configType.GetField("localMaxSizeMegabytes")?.GetValue(clLoaded), 50),
+                    cfgLocalOk != null ? Describe(cfgLocalOk) : "backend=" + ReadStringField(clLoaded, "releaseBackend"));
+                InvokeHook(postprocess, step, buildReport);
+            }
+            finally
+            {
+                LogKitLocalConfig.Delete();
+                ClearBuildEnvironment(retDaysVar, maxMbVar, null, null);
+            }
+
             // 로컬 UserSettings/LogKitLocal.json 폴백: 환경변수 없이 릴리스/개발 빌드 모두 자동 주입
             EditorUserBuildSettings.development = false;
             ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
@@ -989,6 +1092,9 @@ public static class LogKitContractDriver
 
         // 3-6c) PostHogClient 런타임 계약(PII 마스킹·$exception·중복제거·세션 상한·session_end 지표)
         RunPostHogClientChecks();
+
+        // 3-6d) Local 전용 모드 런타임 계약(민감정보 마스킹·업로드 차단·보관 정리·환경/성능 진단·ZIP 내보내기)
+        RunGroup("local", RunLocalModeChecks);
 
         ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);
         Environment.SetEnvironmentVariable(FailProbeVariable, null);
@@ -1097,6 +1203,316 @@ public static class LogKitContractDriver
                 GameLogger.SetTelemetryEnabled(prevTel);
             else
                 GameLogger.ResetConsent();
+        }
+    }
+
+    private static void RunLocalModeChecks()
+    {
+        BindingFlags anyStatic = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
+        BindingFlags anyInst = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+        Assembly runtimeAsm = typeof(GameLogger).Assembly;
+
+        // 1) TelemetryBackend enum 호환 값
+        Record("local.enumValuePreservesBackwardCompat",
+            (int)TelemetryBackend.LogKit == 0
+            && (int)TelemetryBackend.PostHog == 1
+            && (int)TelemetryBackend.Disabled == 2
+            && (int)TelemetryBackend.Local == 3,
+            "Local=" + (int)TelemetryBackend.Local);
+
+        // 2) LogSanitizer 민감 정보·PII 마스킹 (어셈블리 Version 및 스택 프레임 보존)
+        Type sanitizerType = runtimeAsm.GetType("LogKit.LogSanitizer");
+        MethodInfo scrubSensitive = sanitizerType?.GetMethod("ScrubSensitiveData", anyStatic);
+        string dirtySample = "path=C:\\Users\\AliceUser\\file.cs unix=/home/bobuser/x.log "
+            + "ph=phc_dummy_token_987654321 auth=Bearer eyJSecretTokenVal "
+            + "json={\"apiKey\":\"secret-api-val\",\"password\":\"myPass123\"} "
+            + "url=http://203.0.113.45:5000/api?key=querySecret "
+            + "steam=76561198012345678 mail=tester@example.com "
+            + "keep=UnityEngine, Version=4.0.0.0 frame=Foo@Assets/Bar.cs:12";
+        string cleaned = scrubSensitive != null ? (string)scrubSensitive.Invoke(null, new object[] { dirtySample }) : string.Empty;
+        Record("local.sanitizerScrubsPiiAndSecrets",
+            !Contains(cleaned, "AliceUser") && !Contains(cleaned, "bobuser")
+            && !Contains(cleaned, "phc_dummy_token_987654321") && !Contains(cleaned, "eyJSecretTokenVal")
+            && !Contains(cleaned, "secret-api-val") && !Contains(cleaned, "myPass123")
+            && !Contains(cleaned, "203.0.113.45") && !Contains(cleaned, "querySecret")
+            && !Contains(cleaned, "76561198012345678") && !Contains(cleaned, "tester@example.com")
+            && Contains(cleaned, "Version=4.0.0.0") && Contains(cleaned, "Foo@Assets/Bar.cs:12"),
+            Shorten(cleaned));
+
+        // 3) localOnly=true 세션은 업로드 목록과 LogShipper 모두에서 완전 차단 (파일 손상·격리·삭제 금지)
+        string tempDir = Path.Combine(Path.GetTempPath(), "logkit-local-contract-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string localPath;
+            string normalPath;
+            using (var lw = new LogFileWriter(tempDir, "sess-local-only"))
+            {
+                lw.WriteSession(new LogSessionHeader { sessionId = "sess-local-only", startedAtUtc = DateTime.UtcNow.ToString("o"), localOnly = true });
+                lw.AppendEntries(new List<LogEntry> { new LogEntry { timestampUtc = DateTime.UtcNow.ToString("o"), level = "Info", category = "Test", message = "stay-local" } });
+                localPath = lw.CurrentFilePath;
+            }
+            using (var nw = new LogFileWriter(tempDir, "sess-normal"))
+            {
+                nw.WriteSession(new LogSessionHeader { sessionId = "sess-normal", startedAtUtc = DateTime.UtcNow.ToString("o"), localOnly = false });
+                nw.AppendEntries(new List<LogEntry> { new LogEntry { timestampUtc = DateTime.UtcNow.ToString("o"), level = "Info", category = "Test", message = "can-upload" } });
+                normalPath = nw.CurrentFilePath;
+            }
+
+            List<string> uploadables = LogFileWriter.GetUploadableFilePaths(tempDir, "current-sess");
+            Record("local.localOnlyHeaderBlocksUploadableList",
+                LogFileWriter.IsLocalOnlySession(localPath)
+                && !LogFileWriter.IsLocalOnlySession(normalPath)
+                && !uploadables.Contains(localPath)
+                && uploadables.Contains(normalPath),
+                "uploadables=" + uploadables.Count);
+
+            var dummyUploader = new LogUploader("http://127.0.0.1:1/unreachable", "dummy", 1);
+            var shipper = new LogShipper(localPath);
+            ShipResult shipResult = shipper.Ship(dummyUploader, final: true, endedCleanly: true);
+            Record("local.shipperRefusesLocalOnlyWithoutUploadOrQuarantine",
+                shipResult == ShipResult.NotReady && File.Exists(localPath) && !File.Exists(localPath + ".corrupt"),
+                "shipResult=" + shipResult + " exists=" + File.Exists(localPath));
+
+            // 4) PruneLocalLogs: 비정상 종료 잔여 .lock/.tmp 정리 + 크래시 본문 보존 + 기간/용량 초과 오래된 세션 삭제 + 활성 세션 보호
+            string pruneDir = Path.Combine(tempDir, "prune");
+            Directory.CreateDirectory(pruneDir);
+            DateTime fakeNow = new DateTime(2026, 12, 20, 12, 0, 0, DateTimeKind.Utc);
+            using (var activeWriter = new LogFileWriter(pruneDir, "sess-active"))
+            {
+                activeWriter.WriteSession(new LogSessionHeader { sessionId = "sess-active", localOnly = true });
+
+                // 크래시 잔여 세션 (최근, stale unlocked .lock + .tmp 동반)
+                string crashJsonl = Path.Combine(pruneDir, "sess-crash.jsonl");
+                string crashMetrics = Path.Combine(pruneDir, "sess-crash.metrics.json");
+                string crashLock = Path.Combine(pruneDir, "sess-crash.lock");
+                string crashTmp = Path.Combine(pruneDir, "sess-crash.metrics.json.tmp");
+                File.WriteAllText(crashJsonl, "{\"sessionId\":\"sess-crash\",\"localOnly\":true}\n");
+                File.WriteAllText(crashMetrics, "{\"metrics\":[]}");
+                File.WriteAllText(crashLock, string.Empty);
+                File.WriteAllText(crashTmp, "partial");
+                File.SetLastWriteTimeUtc(crashJsonl, fakeNow.AddHours(-1));
+                File.SetLastWriteTimeUtc(crashMetrics, fakeNow.AddHours(-1));
+
+                // 보관 기간 초과 세션 (10일 전)
+                string expiredJsonl = Path.Combine(pruneDir, "sess-expired.jsonl");
+                string expiredSummary = Path.Combine(pruneDir, "sess-expired.summary.json");
+                File.WriteAllText(expiredJsonl, "{\"sessionId\":\"sess-expired\",\"localOnly\":true}\n");
+                File.WriteAllText(expiredSummary, "{}");
+                File.SetLastWriteTimeUtc(expiredJsonl, fakeNow.AddDays(-10));
+                File.SetLastWriteTimeUtc(expiredSummary, fakeNow.AddDays(-10));
+
+                // 용량 초과 유발용 오래된 세션 (3일 전, 4KB)
+                string bigOldJsonl = Path.Combine(pruneDir, "sess-big-old.jsonl");
+                File.WriteAllText(bigOldJsonl, new string('A', 4096));
+                File.SetLastWriteTimeUtc(bigOldJsonl, fakeNow.AddDays(-3));
+
+                MethodInfo pruneInternal = typeof(LogFileWriter).GetMethod(
+                    "PruneLocalLogs",
+                    BindingFlags.Static | BindingFlags.NonPublic,
+                    null,
+                    new[] { typeof(string), typeof(string), typeof(int), typeof(long), typeof(DateTime) },
+                    null);
+                pruneInternal.Invoke(null, new object[] { pruneDir, "sess-active", 7, 2048L, fakeNow });
+
+                Record("local.pruneCleansStaleArtifactsAndRespectsAgeAndSize",
+                    File.Exists(activeWriter.CurrentFilePath) && LogFileWriter.IsSessionLocked(activeWriter.CurrentFilePath)
+                    && File.Exists(crashJsonl) && File.Exists(crashMetrics)
+                    && !File.Exists(crashLock) && !File.Exists(crashTmp)
+                    && !File.Exists(expiredJsonl) && !File.Exists(expiredSummary)
+                    && !File.Exists(bigOldJsonl),
+                    "active=" + File.Exists(activeWriter.CurrentFilePath)
+                    + " crashKept=" + File.Exists(crashJsonl)
+                    + " staleLockGone=" + !File.Exists(crashLock)
+                    + " expiredGone=" + !File.Exists(expiredJsonl)
+                    + " bigOldGone=" + !File.Exists(bigOldJsonl));
+
+                // 5) ExportSessionLogsZip: 현재 잠긴 활성 세션 포함 ZIP 생성 확인
+                activeWriter.WriteMetrics(new[] { new MetricSample { key = "WindowAvgFps", count = 3, sum = 180.0 } });
+                activeWriter.WriteSummaryJson("{\"schemaVersion\":1,\"sessionId\":\"sess-active\"}");
+                string zipPath = Path.Combine(tempDir, "export-test.zip");
+                string exported = LogFileWriter.ExportSessionLogsZip(pruneDir, zipPath, 5);
+                int zipEntries = 0;
+                bool hasActiveJsonl = false;
+                bool hasActiveSummary = false;
+                if (!string.IsNullOrEmpty(exported) && File.Exists(exported))
+                {
+                    using (var zfs = new FileStream(exported, FileMode.Open, FileAccess.Read))
+                    using (var archive = new ZipArchive(zfs, ZipArchiveMode.Read))
+                    {
+                        zipEntries = archive.Entries.Count;
+                        foreach (ZipArchiveEntry ze in archive.Entries)
+                        {
+                            if (ze.Name == "sess-active.jsonl") hasActiveJsonl = true;
+                            if (ze.Name == "sess-active.summary.json") hasActiveSummary = true;
+                        }
+                    }
+                }
+                Record("local.exportZipIncludesActiveSessionAndSummary",
+                    !string.IsNullOrEmpty(exported) && hasActiveJsonl && hasActiveSummary && zipEntries >= 3,
+                    "entries=" + zipEntries + " activeJsonl=" + hasActiveJsonl + " summary=" + hasActiveSummary);
+            }
+
+            // 6) LogKitDiagnostics: 실행 환경 스냅샷(PII 제외) + 성능 집계 정확성 + 요약 리포트 + 정상상태 0-할당 확인
+            Type diagType = runtimeAsm.GetType("LogKit.LogKitDiagnostics");
+            MethodInfo collectEnv = diagType?.GetMethod("CollectEnvironmentSnapshot", anyStatic);
+            object envObj = collectEnv?.Invoke(null, null);
+            string envJson = envObj != null ? (string)envObj.GetType().GetMethod("ToCompactJson", anyInst).Invoke(envObj, null) : string.Empty;
+            Record("local.diagnosticsEnvironmentExcludesDeviceIdentifiers",
+                !string.IsNullOrEmpty(envJson)
+                && Contains(envJson, "\"os\":")
+                && Contains(envJson, "\"logicalProcessors\":")
+                && Contains(envJson, "\"graphicsApi\":")
+                && Contains(envJson, "\"unityVersion\":")
+                && !Contains(envJson, "deviceName")
+                && !Contains(envJson, "deviceUniqueIdentifier"),
+                Shorten(envJson));
+
+            Type samplerType = diagType?.GetNestedType("PerformanceSampler", BindingFlags.NonPublic | BindingFlags.Public);
+            object sampler = samplerType != null ? Activator.CreateInstance(samplerType, anyInst, null, new object[] { 1f }, null) : null;
+            try
+            {
+                MethodInfo recordFrame = samplerType.GetMethod("RecordFrame", anyInst);
+                MethodInfo tryConsume = samplerType.GetMethod("TryConsumeWindow", anyInst);
+                for (int i = 0; i < 95; i++) recordFrame.Invoke(sampler, new object[] { 0.016f });
+                for (int i = 0; i < 4; i++) recordFrame.Invoke(sampler, new object[] { 0.025f });
+                recordFrame.Invoke(sampler, new object[] { 0.050f });
+
+                object[] consumeArgs = new object[] { null };
+                bool consumed = (bool)tryConsume.Invoke(sampler, consumeArgs);
+                string winJson = (string)consumeArgs[0];
+
+                MethodInfo buildSummary = diagType.GetMethod("BuildLocalSummaryReportJson", anyStatic);
+                string summaryJson = (string)buildSummary.Invoke(null, new object[]
+                {
+                    new LogSessionHeader { sessionId = "diag-sess", startedAtUtc = DateTime.UtcNow.ToString("o"), localOnly = true },
+                    DateTime.UtcNow.ToString("o"),
+                    1.67,
+                    true,
+                    envObj,
+                    sampler,
+                    new[]
+                    {
+                        new MetricSample { key = "WindowAvgFps", count = 2, sum = 120.0 },
+                        new MetricSample { key = "WindowLow1pFps", count = 2, sum = 90.0 },
+                        new MetricSample { key = "WindowMaxFrameMs", count = 2, sum = 44.0 },
+                        new MetricSample { key = "WindowActiveChunks", count = 2, sum = 30.0 }
+                    }
+                });
+
+                Record("local.diagnosticsPerformanceComputesExactStatsAndSummary",
+                    consumed && !string.IsNullOrEmpty(winJson)
+                    && Contains(winJson, "\"frames\":100")
+                    && Contains(winJson, "\"low1pFps\":20")
+                    && Contains(winJson, "\"p95FrameMs\":16")
+                    && Contains(winJson, "\"p99FrameMs\":25")
+                    && Contains(winJson, "\"maxFrameMs\":50")
+                    && Contains(summaryJson, "\"WindowAvgFps\": {\"count\":2,\"sum\":120,\"avg\":60}")
+                    && Contains(summaryJson, "\"WindowLow1pFps\": {\"count\":2,\"sum\":90,\"avg\":45}")
+                    && Contains(summaryJson, "\"WindowMaxFrameMs\": {\"count\":2,\"sum\":44,\"avg\":22}")
+                    && Contains(summaryJson, "\"WindowActiveChunks\": {\"count\":2,\"sum\":30,\"avg\":15}"),
+                    Shorten(winJson));
+
+                // 정상 상태 GC 할당 / CPU 측정 (2000 프레임 RecordFrame)
+                for (int i = 0; i < 64; i++) recordFrame.Invoke(sampler, new object[] { 0.016f });
+                Action<float> recordDelegate = (Action<float>)Delegate.CreateDelegate(typeof(Action<float>), sampler, recordFrame);
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                long memBefore = GC.GetTotalMemory(true);
+                long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                for (int i = 0; i < 2000; i++) recordDelegate(0.0166f);
+                long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+                long memAfter = GC.GetTotalMemory(false);
+                long allocDelta = Math.Max(0L, memAfter - memBefore);
+                double usPerFrame = ((t1 - t0) * 1000000.0 / System.Diagnostics.Stopwatch.Frequency) / 2000.0;
+                Record("local.performanceSamplerZeroAllocSteadyState",
+                    allocDelta <= 1024 && usPerFrame < 100.0,
+                    "allocBytes2000Frames=" + allocDelta + " usPerFrame=" + usPerFrame.ToString("0.00", CultureInfo.InvariantCulture));
+            }
+            finally
+            {
+                (sampler as IDisposable)?.Dispose();
+            }
+
+            // 7) 격리된 GameLogger Local 백엔드 통합: 기존 게임 메트릭 + Track + PII 마스킹 + 0 업로더 + 종료 플러시/요약 리포트
+            Type loggerType = typeof(GameLogger);
+            FieldInfo instanceField = loggerType.GetField("_instance", anyStatic);
+            object prevInstance = instanceField.GetValue(null);
+            GameObject holder = new GameObject("LogKitLocalModeProbe");
+            holder.hideFlags = HideFlags.HideAndDontSave;
+            holder.SetActive(false);
+            string rtDir = Path.Combine(tempDir, "runtime-local");
+            Directory.CreateDirectory(rtDir);
+            try
+            {
+                GameLogger probe = holder.AddComponent<GameLogger>();
+                loggerType.GetField("_activeBackend", anyInst).SetValue(probe, TelemetryBackend.Local);
+                loggerType.GetField("_uploadEnabled", anyInst).SetValue(probe, false);
+                loggerType.GetField("_bootstrapped", anyInst).SetValue(probe, true);
+                loggerType.GetField("_captureActive", anyInst).SetValue(probe, true);
+                loggerType.GetField("_logDirectory", anyInst).SetValue(probe, rtDir);
+                loggerType.GetField("_sessionId", anyInst).SetValue(probe, "rt-local-sess");
+                loggerType.GetField("_sessionStartTimeUtc", anyInst).SetValue(probe, DateTime.UtcNow.AddSeconds(-5));
+                loggerType.GetField("_sessionStartedAtUtc", anyInst).SetValue(probe, DateTime.UtcNow.AddSeconds(-5).ToString("o"));
+                loggerType.GetField("_sessionHeader", anyInst).SetValue(probe, new LogSessionHeader
+                {
+                    sessionId = "rt-local-sess",
+                    startedAtUtc = DateTime.UtcNow.AddSeconds(-5).ToString("o"),
+                    appVersion = "1.0.0",
+                    unityVersion = Application.unityVersion,
+                    isEditor = false,
+                    platform = "WindowsPlayer",
+                    localOnly = true
+                });
+                loggerType.GetField("_writer", anyInst).SetValue(probe, new LogFileWriter(rtDir, "rt-local-sess"));
+                loggerType.GetField("_environmentSnapshot", anyInst).SetValue(probe, envObj);
+                loggerType.GetField("_performanceSampler", anyInst).SetValue(probe, Activator.CreateInstance(samplerType, anyInst, null, new object[] { 10f }, null));
+                instanceField.SetValue(null, probe);
+
+                GameLogger.Measure("WindowAvgFps", 62.5);
+                GameLogger.Measure("WindowLow1pFps", 48.2);
+                GameLogger.Measure("WindowMaxFrameMs", 22.4);
+                GameLogger.Measure("WindowActiveChunks", 16);
+                GameLogger.Track("run_end", new BoundsWireShape { scene = "Main" });
+                GameLogger.Info("Diag", "User C:\\Users\\SecretPlayer\\save.dat steam=76561198099999999 ip=198.51.100.7 Bearer tokXYZ");
+
+                LogKitStatusSnapshot snap = GameLogger.GetStatusSnapshot();
+                GameLogger.FlushNow(1000);
+                loggerType.GetMethod("TriggerQuitFlush", anyInst).Invoke(probe, new object[] { 1000 });
+
+                string rtJsonl = Path.Combine(rtDir, "rt-local-sess.jsonl");
+                string rtMetrics = Path.Combine(rtDir, "rt-local-sess.metrics.json");
+                string rtSummary = Path.Combine(rtDir, "rt-local-sess.summary.json");
+                string jsonlText = File.Exists(rtJsonl) ? File.ReadAllText(rtJsonl) : string.Empty;
+                string metricsText = File.Exists(rtMetrics) ? File.ReadAllText(rtMetrics) : string.Empty;
+                string summaryText = File.Exists(rtSummary) ? File.ReadAllText(rtSummary) : string.Empty;
+
+                bool noUploader = loggerType.GetField("_uploader", anyInst).GetValue(probe) == null
+                    && loggerType.GetField("_shipper", anyInst).GetValue(probe) == null
+                    && loggerType.GetField("_postHogClient", anyInst).GetValue(probe) == null;
+
+                Record("local.isolatedRuntimeRecordsGameMetricsAndScrubsPiiWithoutNetwork",
+                    noUploader
+                    && snap.activeBackend == "Local" && snap.lastUploadStatus == "LocalOnly" && !snap.uploadEnabled && string.IsNullOrEmpty(snap.serverUrl)
+                    && Contains(jsonlText, "\"localOnly\":true")
+                    && Contains(jsonlText, "\"message\":\"run_end\"")
+                    && !Contains(jsonlText, "SecretPlayer") && !Contains(jsonlText, "76561198099999999")
+                    && !Contains(jsonlText, "198.51.100.7") && !Contains(jsonlText, "tokXYZ")
+                    && Contains(metricsText, "WindowAvgFps") && Contains(metricsText, "WindowLow1pFps")
+                    && Contains(metricsText, "WindowMaxFrameMs") && Contains(metricsText, "WindowActiveChunks")
+                    && Contains(summaryText, "\"environment\":") && Contains(summaryText, "\"performance\":")
+                    && !LogFileWriter.IsSessionLocked(rtJsonl),
+                    "jsonl=" + jsonlText.Length + "B metrics=" + metricsText.Length + "B summary=" + summaryText.Length + "B");
+            }
+            finally
+            {
+                instanceField.SetValue(null, prevInstance);
+                if (holder != null) UnityEngine.Object.DestroyImmediate(holder);
+            }
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
         }
     }
 

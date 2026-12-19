@@ -23,12 +23,20 @@ namespace LogKit
     {
         private const string DEFAULT_SERVER_URL = "http://localhost:5000/api/logs";
         private const string LOG_DIRECTORY_NAME = "Logs";
+        private const string LOCAL_SUBDIRECTORY_NAME = "Local";
+        private const string EXPORTS_SUBDIRECTORY_NAME = "Exports";
         private const string UNITY_CATEGORY = "Unity";
+        private const string ENV_CATEGORY = "LogKit.Env";
+        private const string PERF_CATEGORY = "LogKit.Perf";
         private const string LEVEL_INFO = "Info";
         private const string LEVEL_WARNING = "Warning";
         private const string LEVEL_ERROR = "Error";
 
         private const int PENDING_RETENTION_DAYS = 30;
+        private const int DEFAULT_LOCAL_RETENTION_DAYS = 7;
+        private const int DEFAULT_LOCAL_MAX_SIZE_MEGABYTES = 100;
+        private const float DEFAULT_PERF_SAMPLE_INTERVAL_SECONDS = 10f;
+        private const int LOCAL_PRUNE_INTERVAL_SECONDS = 300;
         private const int QUIT_WAIT_MILLISECONDS = 3000;
         private const int QUIT_WRITER_JOIN_MILLISECONDS = 1500;
         private const int WRITER_SIGNAL_POLL_MILLISECONDS = 200;
@@ -49,7 +57,7 @@ namespace LogKit
         // 프로젝트 업로드 키. 서버가 이 키로 프로젝트를 정하므로 프로젝트마다 다른 값을 넣는다. 기본값을 두지 않는다.
         [SerializeField] private string _apiKey = string.Empty;
 
-        [Header("릴리즈 빌드 (PostHog)")]
+        [Header("릴리즈 빌드 (PostHog / Local / Disabled)")]
         [SerializeField] private TelemetryBackend _releaseBackend = TelemetryBackend.PostHog;
         [SerializeField] private string _posthogHost = PostHogClient.DefaultHost;
         [SerializeField] private string _posthogApiKey = string.Empty;
@@ -57,6 +65,22 @@ namespace LogKit
         [SerializeField] private bool _captureReleaseExceptions = true;
         [SerializeField] private int _maxReleaseEventsPerSession = PostHogClient.DefaultMaxEventsPerSession;
         [SerializeField] private int _maxReleaseExceptionsPerSession = PostHogClient.DefaultMaxExceptionsPerSession;
+
+        [Header("로컬 전용 진단 (Release Local 모드)")]
+        [SerializeField] [Tooltip("로컬 전용 로그의 최대 보관 기간(일). 0 이하이면 기간 제한을 두지 않는다.")]
+        private int _localRetentionDays = DEFAULT_LOCAL_RETENTION_DAYS;
+        [SerializeField] [Tooltip("로컬 전용 로그 폴더의 최대 누적 용량(MB). 초과 시 오래된 세션부터 자동 삭제한다.")]
+        private int _localMaxSizeMegabytes = DEFAULT_LOCAL_MAX_SIZE_MEGABYTES;
+        [SerializeField] [Tooltip("로컬 전용 모드 시작 시 실행 환경(OS·CPU·GPU·RAM·해상도·품질 등) 스냅샷을 1회 기록한다.")]
+        private bool _recordEnvironmentInfo = true;
+        [SerializeField] [Tooltip("로컬 전용 모드에서 구간별 FPS·프레임 시간(P95/P99/Max)·메모리·GC 지표를 자동 집계해 기록한다.")]
+        private bool _recordPerformanceDiagnostics = true;
+        [SerializeField] [Tooltip("로컬 전용 성능 집계 주기(초). 최소 1초.")]
+        private float _performanceSampleIntervalSeconds = DEFAULT_PERF_SAMPLE_INTERVAL_SECONDS;
+        [SerializeField] [Tooltip("로컬 전용 로그에서 사용자 경로·Steam ID·IP·인증 토큰·API 키 등 민감 정보를 자동 마스킹한다.")]
+        private bool _scrubSensitiveInfoInLocalLogs = true;
+        [SerializeField] [Tooltip("로컬 전용 세션 종료 시 사람이 읽기 쉬운 요약 리포트({세션ID}.summary.json)를 함께 저장한다.")]
+        private bool _writeLocalSummaryReport = true;
 
         [Header("수집 설정")]
         [SerializeField] private bool _captureUnityLogs = true;
@@ -103,6 +127,13 @@ namespace LogKit
             public bool? CaptureReleaseExceptions;
             public int? MaxReleaseEventsPerSession;
             public int? MaxReleaseExceptionsPerSession;
+            public int? LocalRetentionDays;
+            public int? LocalMaxSizeMegabytes;
+            public bool? RecordEnvironmentInfo;
+            public bool? RecordPerformanceDiagnostics;
+            public float? PerformanceSampleIntervalSeconds;
+            public bool? ScrubSensitiveInfoInLocalLogs;
+            public bool? WriteLocalSummaryReport;
         }
 
         private readonly object _queueLock = new object();
@@ -113,11 +144,17 @@ namespace LogKit
         private volatile PostHogClient _postHogClient;
         private volatile TelemetryBackend _activeBackend = TelemetryBackend.LogKit;
         private bool _releaseBackendExplicit;
+        private bool _localRetentionExplicit;
+        private bool _localMaxSizeExplicit;
         private DateTime _sessionStartTimeUtc;
+        private DateTime _lastLocalPruneUtc;
+        private LogKitDiagnostics.EnvironmentSnapshot _environmentSnapshot;
+        private LogKitDiagnostics.PerformanceSampler _performanceSampler;
         // 여러 출처를 조합할 때 진단 창은 실제로 사용한 값 중 가장 우선순위가 높은 출처를 표시한다.
         private enum ConfigSource { Default, BuildConfig, EditorEnv, EditorLocal, Inspector, Configure }
         private ConfigSource _urlSource;
         private ConfigSource _keySource;
+        private ConfigSource _backendSource;
         private bool _uploadEnabled = true;
         private int _metricsDirty;
         private bool _sessionFileCreated;
@@ -191,7 +228,7 @@ namespace LogKit
             Application.logMessageReceivedThreaded += CaptureUnityLog;
         }
 
-        /// <summary>현재 활성 전송 백엔드(에디터·개발 빌드는 LogKit, 릴리스 빌드는 PostHog 또는 Disabled).</summary>
+        /// <summary>현재 활성 전송 백엔드(에디터·개발 빌드는 LogKit, 릴리스 빌드는 Local·PostHog·LogKit 또는 Disabled).</summary>
         public static TelemetryBackend ActiveBackend
         {
             get
@@ -202,6 +239,15 @@ namespace LogKit
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
                 return TelemetryBackend.LogKit;
 #else
+                TelemetryBackend? configured;
+                lock (_configLock)
+                {
+                    configured = _overrides?.ReleaseBackend;
+                }
+                if (configured == TelemetryBackend.Disabled)
+                    return TelemetryBackend.Disabled;
+                if (configured == TelemetryBackend.Local)
+                    return TelemetryBackend.Local;
                 return IsTelemetryEnabled ? TelemetryBackend.PostHog : TelemetryBackend.Disabled;
 #endif
             }
@@ -386,6 +432,134 @@ namespace LogKit
         }
 
         /// <summary>
+        /// 릴리스 로컬 전용(Local) 모드의 보관 정책·환경/성능 진단·민감 정보 마스킹 옵션을 코드로 지정한다.
+        /// 초기화 전 호출 시 초기화에 적용되며, null 항목은 기존 설정을 유지한다.
+        /// </summary>
+        public static void ConfigureLocal(
+            int? retentionDays = null,
+            int? maxSizeMegabytes = null,
+            bool? recordEnvironmentInfo = null,
+            bool? recordPerformanceDiagnostics = null,
+            float? performanceSampleIntervalSeconds = null,
+            bool? scrubSensitiveInfo = null,
+            bool? writeSummaryReport = null,
+            TelemetryBackend? releaseBackend = null)
+        {
+            lock (_configLock)
+            {
+                GameLogger logger = _instance;
+                if (!ReferenceEquals(logger, null))
+                {
+                    logger.ApplyLocalValues(retentionDays, maxSizeMegabytes, recordEnvironmentInfo,
+                        recordPerformanceDiagnostics, performanceSampleIntervalSeconds, scrubSensitiveInfo, writeSummaryReport, releaseBackend);
+                    return;
+                }
+                if (_overrides == null)
+                    _overrides = new Overrides();
+                if (retentionDays.HasValue) _overrides.LocalRetentionDays = retentionDays;
+                if (maxSizeMegabytes.HasValue) _overrides.LocalMaxSizeMegabytes = maxSizeMegabytes;
+                if (recordEnvironmentInfo.HasValue) _overrides.RecordEnvironmentInfo = recordEnvironmentInfo;
+                if (recordPerformanceDiagnostics.HasValue) _overrides.RecordPerformanceDiagnostics = recordPerformanceDiagnostics;
+                if (performanceSampleIntervalSeconds.HasValue) _overrides.PerformanceSampleIntervalSeconds = performanceSampleIntervalSeconds;
+                if (scrubSensitiveInfo.HasValue) _overrides.ScrubSensitiveInfoInLocalLogs = scrubSensitiveInfo;
+                if (writeSummaryReport.HasValue) _overrides.WriteLocalSummaryReport = writeSummaryReport;
+                if (releaseBackend.HasValue) _overrides.ReleaseBackend = releaseBackend;
+            }
+        }
+
+        /// <summary>현재 활성 세션의 로그 폴더 경로를 반환한다. 초기화 전이면 기본 경로를 반환한다.</summary>
+        public static string GetLogDirectory()
+        {
+            GameLogger logger = _instance;
+            if (!ReferenceEquals(logger, null) && !string.IsNullOrEmpty(logger._logDirectory))
+                return logger._logDirectory;
+            return Path.Combine(Application.persistentDataPath, LOG_DIRECTORY_NAME);
+        }
+
+        /// <summary>릴리스 로컬 전용 로그 폴더(Application.persistentDataPath/Logs/Local) 경로를 반환한다.</summary>
+        public static string GetLocalLogDirectory()
+        {
+            return Path.Combine(Application.persistentDataPath, LOG_DIRECTORY_NAME, LOCAL_SUBDIRECTORY_NAME);
+        }
+
+        /// <summary>
+        /// 최근 로컬 전용 세션 로그(.jsonl·.metrics.json·.summary.json)를 사용자 제보용 단일 ZIP 파일로 묶어 내보낸다.
+        /// 현재 기록 중인 세션이 있으면 먼저 디스크에 플러시하고 최신 요약 리포트를 갱신한 뒤 포함하며, 외부 전송은 하지 않는다.
+        /// 성공 시 생성된 ZIP 경로를, 내보낼 로그가 없거나 실패 시 빈 문자열을 반환한다.
+        /// </summary>
+        public static string ExportLocalLogs(string destinationZipPath = null, int maxRecentSessions = 5)
+        {
+            try
+            {
+                GameLogger logger = _instance;
+                string sourceDir = GetLocalLogDirectory();
+                if (!ReferenceEquals(logger, null) && logger._bootstrapped && logger._activeBackend == TelemetryBackend.Local)
+                {
+                    logger.FlushQueue();
+                    if (logger._writeLocalSummaryReport)
+                        logger.WriteLocalSummaryReportSafe(endedCleanly: false);
+                    sourceDir = logger._logDirectory;
+                }
+
+                if (!Directory.Exists(sourceDir))
+                {
+                    string fallbackDir = GetLogDirectory();
+                    if (Directory.Exists(fallbackDir))
+                        sourceDir = fallbackDir;
+                }
+
+                string targetZip = string.IsNullOrWhiteSpace(destinationZipPath)
+                    ? Path.Combine(Application.persistentDataPath, LOG_DIRECTORY_NAME, EXPORTS_SUBDIRECTORY_NAME,
+                        "logkit-logs-" + DateTime.UtcNow.ToString("yyyyMMdd_HHmmss") + ".zip")
+                    : destinationZipPath;
+
+                return LogFileWriter.ExportSessionLogsZip(sourceDir, targetZip, maxRecentSessions);
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        /// <summary>로컬 로그 폴더를 운영체제 파일 탐색기에서 연다(외부 통신 없음). 열기에 성공하면 true를 반환한다.</summary>
+        public static bool OpenLocalLogFolder()
+        {
+            try
+            {
+                string folder = Directory.Exists(GetLocalLogDirectory()) ? GetLocalLogDirectory() : GetLogDirectory();
+                Directory.CreateDirectory(folder);
+                Application.OpenURL(new Uri(folder).AbsoluteUri);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>현재 PC의 실행 환경 스냅샷(OS·CPU·GPU·RAM·해상도·품질 등, PII 제외)을 로그 항목 1건으로 즉시 기록한다.</summary>
+        public static void RecordEnvironmentSnapshot()
+        {
+            try
+            {
+                LogKitDiagnostics.EnvironmentSnapshot env = LogKitDiagnostics.CollectEnvironmentSnapshot();
+                Submit(new LogEntry
+                {
+                    timestampUtc = DateTime.UtcNow.ToString("o"),
+                    level = LEVEL_INFO,
+                    category = ENV_CATEGORY,
+                    message = "environment",
+                    dataJson = env.ToCompactJson(),
+                    stackTrace = string.Empty
+                }, false);
+            }
+            catch
+            {
+                // 환경 스냅샷 수집 실패는 게임 진행을 막지 않는다.
+            }
+        }
+
+        /// <summary>
         /// 로그 시스템을 즉시 초기화한다.
         /// 게임 기동 경로에서 호출하며, 초기화 실패는 조용히 무시해 게임을 중단시키지 않는다.
         /// 보통은 자동 부트스트랩(AutoBootstrap)이 대신하므로 직접 호출은 불필요하다.
@@ -499,8 +673,42 @@ namespace LogKit
             {
                 _releaseBackend = releaseBackend.Value;
                 _releaseBackendExplicit = true;
+                _backendSource = ConfigSource.Configure;
             }
             if (requireConsent.HasValue) _requireConsentInRelease = requireConsent.Value;
+        }
+
+        private void ApplyLocalValues(
+            int? retentionDays,
+            int? maxSizeMegabytes,
+            bool? recordEnvironmentInfo,
+            bool? recordPerformanceDiagnostics,
+            float? performanceSampleIntervalSeconds,
+            bool? scrubSensitiveInfo,
+            bool? writeSummaryReport,
+            TelemetryBackend? releaseBackend)
+        {
+            if (retentionDays.HasValue)
+            {
+                _localRetentionDays = retentionDays.Value;
+                _localRetentionExplicit = true;
+            }
+            if (maxSizeMegabytes.HasValue)
+            {
+                _localMaxSizeMegabytes = maxSizeMegabytes.Value;
+                _localMaxSizeExplicit = true;
+            }
+            if (recordEnvironmentInfo.HasValue) _recordEnvironmentInfo = recordEnvironmentInfo.Value;
+            if (recordPerformanceDiagnostics.HasValue) _recordPerformanceDiagnostics = recordPerformanceDiagnostics.Value;
+            if (performanceSampleIntervalSeconds.HasValue) _performanceSampleIntervalSeconds = performanceSampleIntervalSeconds.Value;
+            if (scrubSensitiveInfo.HasValue) _scrubSensitiveInfoInLocalLogs = scrubSensitiveInfo.Value;
+            if (writeSummaryReport.HasValue) _writeLocalSummaryReport = writeSummaryReport.Value;
+            if (releaseBackend.HasValue)
+            {
+                _releaseBackend = releaseBackend.Value;
+                _releaseBackendExplicit = true;
+                _backendSource = ConfigSource.Configure;
+            }
         }
 
         /// <summary>현재 필드 값으로 전송기를 다시 만든다. 설정 변경 후 호출한다.</summary>
@@ -541,11 +749,21 @@ namespace LogKit
             {
                 _releaseBackend = parsed;
                 _releaseBackendExplicit = true;
+                _backendSource = ConfigSource.BuildConfig;
             }
+            if (!_localRetentionExplicit && config.localRetentionDays > 0)
+                _localRetentionDays = config.localRetentionDays;
+            if (!_localMaxSizeExplicit && config.localMaxSizeMegabytes > 0)
+                _localMaxSizeMegabytes = config.localMaxSizeMegabytes;
         }
 
         private static bool TryParseBackend(string value, out TelemetryBackend backend)
         {
+            if (string.Equals(value, "local", StringComparison.OrdinalIgnoreCase))
+            {
+                backend = TelemetryBackend.Local;
+                return true;
+            }
             if (string.Equals(value, "posthog", StringComparison.OrdinalIgnoreCase))
             {
                 backend = TelemetryBackend.PostHog;
@@ -566,14 +784,20 @@ namespace LogKit
             return false;
         }
 
+        private static bool IsFileLoggingBackend(TelemetryBackend backend) =>
+            backend == TelemetryBackend.LogKit || backend == TelemetryBackend.Local;
+
         private TelemetryBackend ResolveActiveBackend()
         {
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
             return TelemetryBackend.LogKit;
 #else
-            if (!ReadTelemetryEnabled(_requireConsentInRelease))
-                return TelemetryBackend.Disabled;
             if (_releaseBackend == TelemetryBackend.Disabled)
+                return TelemetryBackend.Disabled;
+            // Local 모드는 외부 전송이 0바이트인 순수 로컬 진단 모드이므로 외부 텔레메트리 동의 상태와 무관하게 동작한다.
+            if (_releaseBackend == TelemetryBackend.Local)
+                return TelemetryBackend.Local;
+            if (!ReadTelemetryEnabled(_requireConsentInRelease))
                 return TelemetryBackend.Disabled;
             if (_releaseBackend == TelemetryBackend.PostHog)
             {
@@ -637,6 +861,8 @@ namespace LogKit
 
         private ConfigSource GetConfigSource()
         {
+            if (_activeBackend != TelemetryBackend.LogKit)
+                return _backendSource;
             ConfigSource source = _urlSource > _keySource ? _urlSource : _keySource;
             return !_uploadEnabled && source < ConfigSource.EditorLocal ? ConfigSource.EditorLocal : source;
         }
@@ -659,6 +885,9 @@ namespace LogKit
             ApplyPostHogValues(overrides.PostHogApiKey, overrides.PostHogHost, overrides.CaptureReleaseExceptions,
                 overrides.MaxReleaseEventsPerSession, overrides.MaxReleaseExceptionsPerSession, overrides.ReleaseBackend,
                 overrides.RequireConsentInRelease);
+            ApplyLocalValues(overrides.LocalRetentionDays, overrides.LocalMaxSizeMegabytes, overrides.RecordEnvironmentInfo,
+                overrides.RecordPerformanceDiagnostics, overrides.PerformanceSampleIntervalSeconds,
+                overrides.ScrubSensitiveInfoInLocalLogs, overrides.WriteLocalSummaryReport, null);
         }
 
         /// <summary>
@@ -719,7 +948,7 @@ namespace LogKit
                 return;
             }
 
-            if (logger._activeBackend == TelemetryBackend.LogKit)
+            if (IsFileLoggingBackend(logger._activeBackend))
             {
                 Submit(new LogEntry
                 {
@@ -773,22 +1002,24 @@ namespace LogKit
                 lock (logger._queueLock)
                 {
                     bool isPostHog = logger._activeBackend == TelemetryBackend.PostHog;
+                    bool isLocal = logger._activeBackend == TelemetryBackend.Local;
+                    bool isDisabled = logger._activeBackend == TelemetryBackend.Disabled;
                     PostHogClient ph = logger._postHogClient;
                     return new LogKitStatusSnapshot
                     {
                         isInitialized = logger._bootstrapped,
                         sessionId = logger._sessionId,
-                        serverUrl = isPostHog ? (ph != null ? ph.EndpointUrl : PostHogClient.NormalizeHost(logger._posthogHost) + "/batch/") : logger.ResolveServerUrl(),
+                        serverUrl = isLocal || isDisabled ? string.Empty : (isPostHog ? (ph != null ? ph.EndpointUrl : PostHogClient.NormalizeHost(logger._posthogHost) + "/batch/") : logger.ResolveServerUrl()),
                         configSource = logger.GetConfigSource().ToString(),
-                        hasApiKey = isPostHog ? !string.IsNullOrWhiteSpace(logger._posthogApiKey) : !string.IsNullOrWhiteSpace(logger._apiKey),
-                        uploadEnabled = isPostHog ? ph != null : logger._uploadEnabled,
+                        hasApiKey = isLocal || isDisabled ? false : (isPostHog ? !string.IsNullOrWhiteSpace(logger._posthogApiKey) : !string.IsNullOrWhiteSpace(logger._apiKey)),
+                        uploadEnabled = isLocal || isDisabled ? false : (isPostHog ? ph != null : logger._uploadEnabled),
                         queuedEntries = isPostHog ? (ph != null ? ph.QueuedCount : 0) : logger._queue.Count,
-                        sentParts = logger._sentParts,
-                        lastHttpStatusCode = logger._lastHttpStatusCode,
-                        lastUploadStatus = logger._activeBackend == TelemetryBackend.Disabled ? "Disabled" : (isPostHog || logger._uploadEnabled ? logger._lastUploadStatus : "Disabled"),
+                        sentParts = isLocal || isDisabled ? 0 : logger._sentParts,
+                        lastHttpStatusCode = isLocal || isDisabled ? 0 : logger._lastHttpStatusCode,
+                        lastUploadStatus = isLocal ? "LocalOnly" : (isDisabled ? "Disabled" : (isPostHog || logger._uploadEnabled ? logger._lastUploadStatus : "Disabled")),
                         lastError = logger._lastError,
-                        lastUploadUtc = logger._lastUploadUtc,
-                        logDirectory = isPostHog ? string.Empty : logger._logDirectory,
+                        lastUploadUtc = isLocal || isDisabled ? string.Empty : logger._lastUploadUtc,
+                        logDirectory = isPostHog || isDisabled ? string.Empty : logger._logDirectory,
                         activeBackend = logger._activeBackend.ToString()
                     };
                 }
@@ -926,7 +1157,17 @@ namespace LogKit
             if (activeScene.IsValid())
                 _currentSceneName = activeScene.name;
 
-            _flushTimer += Time.unscaledDeltaTime;
+            float dt = Time.unscaledDeltaTime;
+            if (_activeBackend == TelemetryBackend.Local && _performanceSampler != null)
+            {
+                _performanceSampler.RecordFrame(dt);
+                if (_performanceSampler.TryConsumeWindow(out string windowJson))
+                {
+                    EnqueueLocalDiagnosticEntry(PERF_CATEGORY, "window", windowJson);
+                }
+            }
+
+            _flushTimer += dt;
             if (_flushTimer < _flushIntervalSeconds)
                 return;
 
@@ -943,7 +1184,12 @@ namespace LogKit
 
         void OnApplicationPause(bool paused)
         {
-            if (paused && _flushOnPause && _bootstrapped && !_quitting)
+            if (!paused)
+            {
+                _performanceSampler?.OnApplicationResumed();
+                return;
+            }
+            if (_flushOnPause && _bootstrapped && !_quitting)
                 FlushNowInternal(PAUSE_FLUSH_TIMEOUT_MILLISECONDS);
         }
 
@@ -971,6 +1217,11 @@ namespace LogKit
             if (_activeBackend == TelemetryBackend.PostHog)
             {
                 _postHogClient?.FlushNow(timeoutMilliseconds);
+                return;
+            }
+            if (_activeBackend == TelemetryBackend.Local)
+            {
+                FlushQueue();
                 return;
             }
             if (_activeBackend != TelemetryBackend.LogKit)
@@ -1012,13 +1263,27 @@ namespace LogKit
                     {
                         _postHogClient?.StopAndFlush(0);
                     }
+                    else if (_activeBackend == TelemetryBackend.Local)
+                    {
+                        FinalizeLocalDiagnostics(endedCleanly: false);
+                        FlushQueue();
+                        if (_writeLocalSummaryReport)
+                            WriteLocalSummaryReportSafe(endedCleanly: false);
+                        _writer?.ReleaseLock();
+                    }
                     else if (_writer != null)
                     {
                         FlushQueue();
-                        _shipper.ReleaseWhenIdle(_writer);
+                        if (_shipper != null) _shipper.ReleaseWhenIdle(_writer);
+                        else _writer.ReleaseLock();
                     }
                 }
+                DisposePerformanceSampler();
                 lock (_configLock) _instance = null;
+            }
+            else
+            {
+                DisposePerformanceSampler();
             }
         }
 
@@ -1053,6 +1318,7 @@ namespace LogKit
             {
                 if (ResolveServerUrl() != DEFAULT_SERVER_URL) _urlSource = ConfigSource.Inspector;
                 if (!string.IsNullOrWhiteSpace(_apiKey)) _keySource = ConfigSource.Inspector;
+                if (_releaseBackend != TelemetryBackend.PostHog) _backendSource = ConfigSource.Inspector;
                 ConsumeStartupOverrides();
 #if UNITY_EDITOR
                 LogKitLocalConfig local = LogKitLocalConfig.Load();
@@ -1071,21 +1337,32 @@ namespace LogKit
                 if (_preInitMetrics.Count != 0) _metricsDirty = 1;
                 _preInitMetrics.Clear();
 
-                if (_activeBackend == TelemetryBackend.LogKit)
+                if (IsFileLoggingBackend(_activeBackend))
                 {
+                    bool isLocal = _activeBackend == TelemetryBackend.Local;
+                    if (isLocal)
+                    {
+                        _uploadEnabled = false;
+                        _logDirectory = Path.Combine(Application.persistentDataPath, LOG_DIRECTORY_NAME, LOCAL_SUBDIRECTORY_NAME);
+                        _sessionHeader.localOnly = true;
+                        _lastLocalPruneUtc = DateTime.UtcNow;
+                    }
+
                     _writer = new LogFileWriter(_logDirectory, _sessionId);
-                    _shipper = new LogShipper(_writer.CurrentFilePath, RecordUpload);
+                    _shipper = isLocal ? null : new LogShipper(_writer.CurrentFilePath, RecordUpload);
                     while (_preInitQueue.Count > 0)
                     {
                         var pending = _preInitQueue.Dequeue();
                         if (pending.unity && !_captureUnityLogs) continue;
                         pending.entry.scene = _currentSceneName;
+                        if (isLocal && _scrubSensitiveInfoInLocalLogs)
+                            SanitizeEntry(pending.entry);
                         _queue.Enqueue(pending.entry);
                     }
                     while (_preInitEvents.Count > 0)
                     {
                         var ev = _preInitEvents.Dequeue();
-                        _queue.Enqueue(new LogEntry
+                        LogEntry eventEntry = new LogEntry
                         {
                             timestampUtc = DateTime.UtcNow.ToString("o"),
                             level = LEVEL_INFO,
@@ -1094,7 +1371,32 @@ namespace LogKit
                             message = ev.eventName,
                             dataJson = ev.propertiesJson,
                             stackTrace = string.Empty
-                        });
+                        };
+                        if (isLocal && _scrubSensitiveInfoInLocalLogs)
+                            SanitizeEntry(eventEntry);
+                        _queue.Enqueue(eventEntry);
+                    }
+
+                    if (isLocal)
+                    {
+                        if (_recordEnvironmentInfo)
+                        {
+                            _environmentSnapshot = LogKitDiagnostics.CollectEnvironmentSnapshot();
+                            _queue.Enqueue(new LogEntry
+                            {
+                                timestampUtc = _sessionStartedAtUtc,
+                                level = LEVEL_INFO,
+                                category = ENV_CATEGORY,
+                                scene = _currentSceneName,
+                                message = "environment",
+                                dataJson = _environmentSnapshot.ToCompactJson(),
+                                stackTrace = string.Empty
+                            });
+                        }
+                        if (_recordPerformanceDiagnostics)
+                        {
+                            _performanceSampler = new LogKitDiagnostics.PerformanceSampler(_performanceSampleIntervalSeconds);
+                        }
                     }
                 }
                 else if (_activeBackend == TelemetryBackend.PostHog)
@@ -1143,6 +1445,8 @@ namespace LogKit
 
             if (_activeBackend == TelemetryBackend.LogKit)
                 RetryPendingUploads();
+            else if (_activeBackend == TelemetryBackend.Local)
+                PruneLocalLogsInBackground();
         }
 
         private static string GetOrCreateAnonymousId()
@@ -1171,11 +1475,11 @@ namespace LogKit
                 _postHogClient?.Start();
                 return;
             }
-            if (_activeBackend != TelemetryBackend.LogKit || _workers != null) return;
+            if (!IsFileLoggingBackend(_activeBackend) || _workers != null) return;
             WorkerRun run = _workers = new WorkerRun();
             _writerThread = new Thread(() => WriterLoop(run)) { IsBackground = true, Name = "LogKit.Writer" };
             _writerThread.Start();
-            if (_uploadEnabled)
+            if (_activeBackend == TelemetryBackend.LogKit && _uploadEnabled)
                 new Thread(() => ShipperLoop(run)) { IsBackground = true, Name = "LogKit.Shipper" }.Start();
         }
 
@@ -1315,6 +1619,8 @@ namespace LogKit
                 return;
             }
             if (unity && (!logger._captureActive || !logger._captureUnityLogs)) return;
+            if (logger._activeBackend == TelemetryBackend.Local && logger._scrubSensitiveInfoInLocalLogs)
+                SanitizeEntry(entry);
             entry.scene = logger._currentSceneName;
             lock (logger._queueLock)
                 if (!logger._quitFlushTriggered) logger._queue.Enqueue(entry);
@@ -1350,7 +1656,7 @@ namespace LogKit
         /// </summary>
         private void FlushQueue()
         {
-            if (_activeBackend != TelemetryBackend.LogKit || _writer == null)
+            if (!IsFileLoggingBackend(_activeBackend) || _writer == null)
                 return;
             lock (_stateLock)
             {
@@ -1361,6 +1667,12 @@ namespace LogKit
                     EnsureSessionFile();
                     _writer.AppendEntries(DrainQueue());
                     if (dirty) _writer.WriteMetrics(SnapshotMetrics());
+                    if (_activeBackend == TelemetryBackend.Local
+                        && (DateTime.UtcNow - _lastLocalPruneUtc).TotalSeconds >= LOCAL_PRUNE_INTERVAL_SECONDS)
+                    {
+                        _lastLocalPruneUtc = DateTime.UtcNow;
+                        LogFileWriter.PruneLocalLogs(_logDirectory, _sessionId, _localRetentionDays, MaxLocalTotalBytes());
+                    }
                 }
                 catch
                 {
@@ -1486,6 +1798,18 @@ namespace LogKit
                 return;
             }
 
+            if (_activeBackend == TelemetryBackend.Local)
+            {
+                FinalizeLocalDiagnostics(endedCleanly: true);
+                StopWorkers(QUIT_WRITER_JOIN_MILLISECONDS);
+                FlushQueue();
+                if (_writeLocalSummaryReport)
+                    WriteLocalSummaryReportSafe(endedCleanly: true);
+                DisposePerformanceSampler();
+                _writer?.ReleaseLock();
+                return;
+            }
+
             if (_activeBackend != TelemetryBackend.LogKit)
                 return;
 
@@ -1494,11 +1818,116 @@ namespace LogKit
             if (_writer == null) return;
             if (!_uploadEnabled || !_uploadOnQuit || !_sessionFileCreated)
             {
-                _shipper.ReleaseWhenIdle(_writer);
+                if (_shipper != null) _shipper.ReleaseWhenIdle(_writer);
+                else _writer.ReleaseLock();
                 return;
             }
 
             StartUploadThread(new List<LogShipper> { _shipper }, true, waitMilliseconds);
+        }
+
+        private void EnqueueLocalDiagnosticEntry(string category, string message, string dataJson)
+        {
+            LogEntry entry = new LogEntry
+            {
+                timestampUtc = DateTime.UtcNow.ToString("o"),
+                level = LEVEL_INFO,
+                category = category,
+                scene = _currentSceneName,
+                message = message,
+                dataJson = dataJson ?? string.Empty,
+                stackTrace = string.Empty
+            };
+            lock (_queueLock)
+                if (!_quitFlushTriggered) _queue.Enqueue(entry);
+        }
+
+        private void FinalizeLocalDiagnostics(bool endedCleanly)
+        {
+            try
+            {
+                LogKitDiagnostics.PerformanceSampler sampler = _performanceSampler;
+                if (sampler == null)
+                    return;
+                string perfSummary = sampler.BuildSessionPerformanceCompactJson();
+                LogEntry summaryEntry = new LogEntry
+                {
+                    timestampUtc = DateTime.UtcNow.ToString("o"),
+                    level = LEVEL_INFO,
+                    category = PERF_CATEGORY,
+                    scene = _currentSceneName,
+                    message = endedCleanly ? "summary" : "summary_partial",
+                    dataJson = perfSummary,
+                    stackTrace = string.Empty
+                };
+                lock (_queueLock)
+                    _queue.Enqueue(summaryEntry);
+            }
+            catch
+            {
+                // 종료 요약 실패는 종료 절차를 막지 않는다.
+            }
+        }
+
+        private void WriteLocalSummaryReportSafe(bool endedCleanly)
+        {
+            try
+            {
+                if (_writer == null)
+                    return;
+                double durationSec = Math.Max(0.0, (DateTime.UtcNow - _sessionStartTimeUtc).TotalSeconds);
+                string reportJson = LogKitDiagnostics.BuildLocalSummaryReportJson(
+                    _sessionHeader,
+                    DateTime.UtcNow.ToString("o"),
+                    durationSec,
+                    endedCleanly,
+                    _environmentSnapshot,
+                    _performanceSampler,
+                    SnapshotMetrics());
+                _writer.WriteSummaryJson(reportJson);
+            }
+            catch
+            {
+                // 디스크 부족·권한 오류 시 요약 리포트 쓰기 실패를 삼켜 게임 종료를 막지 않는다.
+            }
+        }
+
+        private void DisposePerformanceSampler()
+        {
+            LogKitDiagnostics.PerformanceSampler sampler = _performanceSampler;
+            _performanceSampler = null;
+            try { sampler?.Dispose(); }
+            catch { }
+        }
+
+        private void PruneLocalLogsInBackground()
+        {
+            string dir = _logDirectory;
+            string sessionId = _sessionId;
+            int days = _localRetentionDays;
+            long maxBytes = MaxLocalTotalBytes();
+            Thread thread = new Thread(() => LogFileWriter.PruneLocalLogs(dir, sessionId, days, maxBytes))
+            {
+                IsBackground = true,
+                Name = "LogKit.LocalPrune"
+            };
+            thread.Start();
+        }
+
+        private long MaxLocalTotalBytes()
+        {
+            return _localMaxSizeMegabytes > 0 ? (long)_localMaxSizeMegabytes * 1024L * 1024L : 0L;
+        }
+
+        private static void SanitizeEntry(LogEntry entry)
+        {
+            if (entry == null) return;
+            if (!string.IsNullOrEmpty(entry.message))
+                entry.message = LogSanitizer.ScrubSensitiveData(entry.message);
+            if (!string.IsNullOrEmpty(entry.dataJson))
+                entry.dataJson = LogSanitizer.ScrubSensitiveData(entry.dataJson);
+            if (!string.IsNullOrEmpty(entry.stackTrace))
+                entry.stackTrace = LogSanitizer.ScrubSensitiveData(entry.stackTrace);
         }
 
         /// <summary>

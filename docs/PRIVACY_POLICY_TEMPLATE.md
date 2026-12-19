@@ -1,7 +1,9 @@
 # Steam 출시용 개인정보처리방침 템플릿 (Privacy Policy Template — EN / KO)
 
 > **사용 방법**: 아래 `[대괄호]` 항목만 본인 게임 정보로 바꾼 뒤 GitHub Pages · Notion 공개 페이지 · itch.io · 자체 웹페이지에 게시하고, 그 URL을 **Steamworks → Store Page → Basic Info → Privacy Policy URL**에 등록하세요.
-> *(본 템플릿은 `LogKit v0.8.1` + `PostHog` 조합의 인디 게임 실무 참고용이며 법률 자문이 아닙니다.)*
+> *(본 템플릿은 `LogKit v0.8.1+` + `PostHog` 조합의 인디 게임 실무 참고용이며 법률 자문이 아닙니다.)*
+>
+> **참고 (`LogKit v0.9.0+` 로컬 전용 모드 `LOGKIT_RELEASE_BACKEND=local`)**: 릴리스 빌드를 `local` 모드로 출시하는 경우 외부 서버·PostHog로 **0바이트만 전송(완전 오프라인)** 되며 익명 추적 ID(`LogKit.AnonymousId`)도 생성하지 않습니다. 로컬 진단 로그(`Application.persistentDataPath/Logs/Local/`)는 사용자 PC에만 보관되고 사용자 계정 경로·SteamID64·IPv4·인증 토큰 등이 자동 마스킹되며, 사용자가 직접 오류 제보로 파일을 첨부해 보낼 때만 개발자에게 전달됩니다.
 
 ---
 

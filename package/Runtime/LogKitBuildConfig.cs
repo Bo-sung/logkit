@@ -20,6 +20,8 @@ namespace LogKit
         public bool disableDevelopmentUpload;
         public string posthogHost;
         public string posthogApiKey;
+        public int localRetentionDays;
+        public int localMaxSizeMegabytes;
 
         /// <summary>
         /// Resources에서 설정을 읽는다. 없거나 읽을 수 없으면 null을 반환한다.

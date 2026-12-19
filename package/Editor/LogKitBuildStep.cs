@@ -26,6 +26,8 @@ namespace LogKit.EditorTools
         public const string PostHogHostVariable = "LOGKIT_POSTHOG_HOST";
         public const string DevelopmentUploadVariable = "LOGKIT_DEVELOPMENT_UPLOAD";
         public const string ReleaseBackendVariable = "LOGKIT_RELEASE_BACKEND";
+        public const string LocalRetentionDaysVariable = "LOGKIT_LOCAL_RETENTION_DAYS";
+        public const string LocalMaxSizeMbVariable = "LOGKIT_LOCAL_MAX_SIZE_MB";
 
         private const string ResourcesFolderName = "Resources";
         private const string FileName = LogKit.LogKitBuildConfig.RESOURCE_NAME + ".json";
@@ -72,14 +74,29 @@ namespace LogKit.EditorTools
             string posthogHost = (Environment.GetEnvironmentVariable(PostHogHostVariable) ?? string.Empty).Trim();
             string url = (Environment.GetEnvironmentVariable(ServerUrlVariable) ?? string.Empty).Trim();
             string key = (Environment.GetEnvironmentVariable(UploadKeyVariable) ?? string.Empty).Trim();
+            int localRetentionDays = TryParsePositiveInt(Environment.GetEnvironmentVariable(LocalRetentionDaysVariable));
+            int localMaxSizeMb = TryParsePositiveInt(Environment.GetEnvironmentVariable(LocalMaxSizeMbVariable));
 
             LogKit.LogKitLocalConfig localConfig = LogKit.LogKitLocalConfig.Load();
             if (!isDevelopment && releaseBackend.Length == 0 && posthogKey.Length == 0 && url.Length == 0 && key.Length == 0
-                && localConfig != null && !string.IsNullOrWhiteSpace(localConfig.posthogApiKey))
+                && localConfig != null)
             {
-                posthogKey = localConfig.posthogApiKey.Trim();
-                if (posthogHost.Length == 0 && !string.IsNullOrWhiteSpace(localConfig.posthogHost))
-                    posthogHost = localConfig.posthogHost.Trim();
+                if (!string.IsNullOrWhiteSpace(localConfig.releaseBackend))
+                    releaseBackend = localConfig.releaseBackend.Trim().ToLowerInvariant();
+
+                if (releaseBackend == "local")
+                {
+                    if (localRetentionDays <= 0 && localConfig.localRetentionDays > 0)
+                        localRetentionDays = localConfig.localRetentionDays;
+                    if (localMaxSizeMb <= 0 && localConfig.localMaxSizeMegabytes > 0)
+                        localMaxSizeMb = localConfig.localMaxSizeMegabytes;
+                }
+                else if ((releaseBackend.Length == 0 || releaseBackend == "posthog") && !string.IsNullOrWhiteSpace(localConfig.posthogApiKey))
+                {
+                    posthogKey = localConfig.posthogApiKey.Trim();
+                    if (posthogHost.Length == 0 && !string.IsNullOrWhiteSpace(localConfig.posthogHost))
+                        posthogHost = localConfig.posthogHost.Trim();
+                }
             }
 
             if (isDevelopment && localConfig != null)
@@ -88,6 +105,15 @@ namespace LogKit.EditorTools
                     url = localConfig.serverUrl.Trim();
                 if (key.Length == 0 && !string.IsNullOrWhiteSpace(localConfig.apiKey))
                     key = localConfig.apiKey.Trim();
+            }
+
+            if (!isDevelopment && releaseBackend.Length > 0
+                && releaseBackend != "disabled" && releaseBackend != "none"
+                && releaseBackend != "local" && releaseBackend != "posthog" && releaseBackend != "logkit")
+            {
+                throw new BuildFailedException(
+                    "[LogKit] " + ReleaseBackendVariable + " 값이 올바르지 않습니다('" + releaseBackend
+                    + "'). local, disabled, posthog, logkit 중 하나를 사용하세요.");
             }
 
             if (!isDevelopment && (releaseBackend == "disabled" || releaseBackend == "none"))
@@ -102,6 +128,25 @@ namespace LogKit.EditorTools
                     posthogApiKey = string.Empty
                 });
                 Debug.Log("[LogKit] 릴리즈 빌드 텔레메트리를 비활성화했습니다(" + ReleaseBackendVariable + "=" + releaseBackend + ").");
+                return;
+            }
+
+            if (!isDevelopment && releaseBackend == "local")
+            {
+                SetPendingCleanup(true);
+                WriteBuildConfigAsset(new LogKit.LogKitBuildConfig
+                {
+                    serverUrl = string.Empty,
+                    uploadKey = string.Empty,
+                    releaseBackend = "local",
+                    posthogHost = string.Empty,
+                    posthogApiKey = string.Empty,
+                    localRetentionDays = localRetentionDays,
+                    localMaxSizeMegabytes = localMaxSizeMb
+                });
+                string retentionNote = (localRetentionDays > 0 ? ", 보관 " + localRetentionDays + "일" : string.Empty)
+                    + (localMaxSizeMb > 0 ? ", 최대 " + localMaxSizeMb + "MB" : string.Empty);
+                Debug.Log("[LogKit] 릴리즈 빌드 설정(Local 전용)을 넣었습니다: 외부 전송 비활성화, 서버 주소·인증 키 제외됨" + retentionNote);
                 return;
             }
 
@@ -216,6 +261,15 @@ namespace LogKit.EditorTools
                 CleanupConfigAsset();
                 throw;
             }
+        }
+
+        private static int TryParsePositiveInt(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return 0;
+            return int.TryParse(raw.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int value) && value > 0
+                ? value
+                : 0;
         }
 
         private static bool IsDevelopmentBuild(BuildReport report)

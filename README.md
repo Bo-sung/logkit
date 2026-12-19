@@ -34,10 +34,10 @@ Count/Measure로 모은 플레이 지표(성공 횟수 등)는 배치와 함께 
 Package Manager → `Add package from git URL`:
 
 ```
-https://github.com/Bo-sung/logkit.git?path=package#v0.8.2
+https://github.com/Bo-sung/logkit.git?path=package#v0.9.0
 ```
 
-- `#v0.8.2` 태그로 버전 고정을 권장한다. 최신이면 태그 부분을 생략한다.
+- `#v0.9.0` 태그로 버전 고정을 권장한다. 최신이면 태그 부분을 생략한다.
 - 오프라인 프로젝트는 `package/` 폴더를 대상 프로젝트의 `Packages/` 아래에 통째로 복사해도 된다(embedded package).
 
 ### 사용법
@@ -70,16 +70,39 @@ if (!GameLogger.HasConsentDecision)
 
 // 게임 설정 화면용 텔레메트리 토글 (언제든 철회 가능, false 시 익명 ID 즉시 삭제)
 GameLogger.SetTelemetryEnabled(false);
+// 로컬 전용 릴리스(LOGKIT_RELEASE_BACKEND=local)에서 사용자 오류 제보용 ZIP 내보내기 (외부 전송 없음)
+string zipPath = GameLogger.ExportLocalLogs();
+GameLogger.OpenLocalLogFolder();
 ```
 
 - 스팀 출시용 영문·한글 개인정보처리방침 템플릿과 첫 실행 동의 팝업 문구, PostHog 대시보드 `Discard client IP data` 체크리스트는 [`docs/PRIVACY_POLICY_TEMPLATE.md`](docs/PRIVACY_POLICY_TEMPLATE.md)에 준비되어 있다.
 
-### 개발(LogKit) vs 릴리스(PostHog) 자동 분리
+### 개발(LogKit) vs 릴리스(Local / Disabled / PostHog / LogKit) 자동 분리
 
-| 빌드 유형 | 전송 대상 | 수집 범위 | 빌드 환경변수 (`LogKitBuildStep`) |
-| --- | --- | --- | --- |
-| **Editor / Development Build** | 사내 **LogKit 서버** | Unity 콘솔 + `Info`/`Warn`/`Error`/`Data`/`Track` + `Count`/`Measure` + 로컬 `Logs/` | `LOGKIT_SERVER_URL`, `LOGKIT_UPLOAD_KEY` |
-| **Release Build** (Steam 출시용) | **PostHog** (기본값) 또는 비활성화 | `session_start` · `session_end`(지표 포함) · `Track`/`TrackJson` (세션당 최대 60건) · 중복 제거 `$exception` (세션당 최대 20건, 사용자 경로 PII 마스킹, `$process_person_profile=false`). 일반 콘솔 로그는 전송하지 않으며 LogKit 내부 URL·키는 빌드에 포함되지 않는다 | `LOGKIT_POSTHOG_API_KEY` (`phc_...`), `LOGKIT_POSTHOG_HOST` (기본 `https://us.i.posthog.com`), `LOGKIT_RELEASE_BACKEND` (`posthog`\|`disabled`\|`logkit`) |
+| 빌드 / 릴리스 백엔드 | 로컬 저장 | 외부 전송 | 수집·동작 범위 | 빌드 환경변수 (`LogKitBuildStep`) |
+| --- | --- | --- | --- | --- |
+| **Editor / Development Build** | O (`Logs/`) | O (기본) / X (`LOGKIT_DEVELOPMENT_UPLOAD=disabled`, `uploadInEditor=false`) | Unity 콘솔 + `Info`/`Warn`/`Error`/`Data`/`Track` + `Count`/`Measure` | `LOGKIT_SERVER_URL`, `LOGKIT_UPLOAD_KEY` (선택: `LOGKIT_DEVELOPMENT_UPLOAD=disabled`) |
+| **Release: `local`** (로컬 전용 진단) | O (`Logs/Local/`) | **X (0바이트)** | 기존 JSONL·`metrics.json`·모든 `GameLogger` API + 실행 환경(`LogKit.Env`) + 구간별 성능(`LogKit.Perf`) + 종료 요약(`summary.json`) + 민감정보 마스킹 + 7일/100MB 자동 정리. 서버 URL·키 없이 빌드/실행되며 추후 `logkit` 전환 시에도 자동 업로드되지 않음 | **`LOGKIT_RELEASE_BACKEND=local`** 단독으로 가능 (선택: `LOGKIT_LOCAL_RETENTION_DAYS`, `LOGKIT_LOCAL_MAX_SIZE_MB`) |
+| **Release: `disabled`** | X | **X (0바이트)** | 로컬 파일 생성·외부 전송 모두 완전 비활성화 | `LOGKIT_RELEASE_BACKEND=disabled` |
+| **Release: `posthog`** (기본값) | X | O (Opt-in 동의 후) | `session_start` · `session_end`(지표 포함) · `Track`/`TrackJson` (세션당 60건) · 중복 제거 `$exception` (세션당 20건, PII 마스킹, `$process_person_profile=false`) | `LOGKIT_POSTHOG_API_KEY` (`phc_...`), `LOGKIT_POSTHOG_HOST` |
+| **Release: `logkit`** | O (`Logs/`) | O (Opt-in 동의 후) | 개발 빌드와 동일한 LogKit 서버 파이프라인 | `LOGKIT_RELEASE_BACKEND=logkit`, `LOGKIT_SERVER_URL`, `LOGKIT_UPLOAD_KEY` |
+
+#### `local` 모드와 사용자 텔레메트리 동의 설정의 우선순위
+1. **외부 전송 백엔드(`posthog` / `logkit`)**: `GameLogger.SetTelemetryEnabled(bool)` · `RequireConsentInRelease`(기본 `true`)에 따라 사용자 동의 전에는 비활성(`Disabled`, 외부 통신 0바이트) 상태를 유지한다.
+2. **로컬 전용 백엔드(`local`)**: 외부 통신이 0바이트이고 익명 추적 ID(`LogKit.AnonymousId`)를 생성하지 않으므로, **사용자 외부 텔레메트리 동의/거부 상태(`IsTelemetryEnabled`, `HasConsentDecision`)와 무관하게** 로컬 진단 로그를 기록한다. `SetTelemetryEnabled(true/false)` 호출은 외부 텔레메트리 선호만 저장하며 `local` 기록을 중단시키거나 PostHog를 활성화하지 않는다.
+3. **완전 비활성화(`disabled`)**: 동의 상태와 무관하게 로컬 기록과 외부 전송을 모두 비활성화한다.
+4. **로컬 전용 로그의 추후 자동 업로드 방지(3중 방어)**:
+   - 물리 경로 분리: `Application.persistentDataPath/Logs/Local/` 하위에 저장(Steam Cloud에서 `Logs/` 제외 규칙 유지 + 구버전 LogKit의 `Logs/*.jsonl` 스캔에서도 원천 격리).
+   - 헤더 표시: 모든 로컬 전용 세션 첫 줄에 `"localOnly":true` 기록.
+   - 업로드기 이중 차단: `LogFileWriter.GetUploadableFilePaths()`와 `LogShipper.Ship()` 모두 `localOnly == true` 파일을 업로드·격리·삭제하지 않고 건너뛴다.
+
+#### CI/CD에서 `local` 모드 빌드 및 검증 방법
+- 릴리스 파이프라인에 **`LOGKIT_RELEASE_BACKEND=local`** 한 줄만 설정한다(`LOGKIT_SERVER_URL`, `LOGKIT_UPLOAD_KEY`, `LOGKIT_POSTHOG_API_KEY`, `LOGKIT_POSTHOG_HOST` 불필요 — 다른 시크릿이 CI 환경에 남아 있어도 `local` 빌드 산출물에는 모두 제외된다).
+- 프로젝트별 보관 정책이 필요하면 선택 변수 `LOGKIT_LOCAL_RETENTION_DAYS`(기본 `7`)와 `LOGKIT_LOCAL_MAX_SIZE_MB`(기본 `100`)를 추가한다.
+- CI 검증 체크:
+  1. 빌드 로그에 `[LogKit] 릴리즈 빌드 설정(Local 전용)을 넣었습니다: 외부 전송 비활성화, 서버 주소·인증 키 제외됨` 출력 확인.
+  2. 빌드 완료 후 작업 트리 `Assets/Resources/LogKitBuildConfig.json` 잔류 0건 확인.
+  3. 패키지 회귀 검증: `LOGKIT_TEST_UNITY=<Unity.exe 경로> dotnet test LogKit.sln -c Release --filter UnityContractTests` (95개 에디터·빌드 계약 검사 실행).
 
 설정은 씬에 `GameLogger` 컴포넌트를 배치해 Inspector에서 덮어쓸 수 있다(없으면 코드 기본값).
 
@@ -88,12 +111,19 @@ GameLogger.SetTelemetryEnabled(false);
 | Development Server Url | `http://localhost:5000/api/logs` | 에디터·Development Build에서 사용 |
 | Release Server Url | `http://localhost:5000/api/logs` | 릴리스에서 `Release Backend=LogKit`으로 명시한 경우에만 사용 |
 | Api Key | (필수, 비워 두지 않는다) | 개발 빌드 LogKit 업로드 키. 서버 `Projects`에 등록한 키와 같아야 한다 |
-| Release Backend | `PostHog` | 릴리스 빌드 전송 대상 (`PostHog` \| `Disabled` \| `LogKit`). `PostHog` 선택 시 API 키가 비어 있으면 안전하게 비활성화된다 |
+| Release Backend | `PostHog` | 릴리스 빌드 전송 대상 (`PostHog` \| `Local` \| `Disabled` \| `LogKit`). `Local`은 외부 통신 없이 로컬 진단만 저장하며, `PostHog` 선택 시 API 키가 비어 있으면 안전하게 비활성화된다 |
+| Local Retention Days | `7` | `Local` 모드 로그 최대 보관 기간(일). 초과 세션은 오래된 것부터 자동 삭제 |
+| Local Max Size Megabytes | `100` | `Local` 모드 로그 폴더 최대 누적 용량(MB). 초과 시 오래된 미잠금 세션부터 자동 삭제(현재 세션 보호) |
+| Record Environment Info | `true` | `Local` 모드 시작 시 OS·CPU·코어·GPU·RAM·VRAM·그래픽 API·해상도·품질·빌드 GUID 1회 자동 기록(기기명·고유 ID 제외) |
+| Record Performance Diagnostics | `true` | `Local` 모드에서 구간별 평균 FPS·1% Low FPS·P95/P99/Max 프레임 시간·프로세스/GPU 메모리·GC 지표를 자동 집계(실측 불가 항목은 `unavailable`로 명시) |
+| Performance Sample Interval Seconds | `10` | `Local` 모드 성능 집계 구간 주기(초) |
+| Scrub Sensitive Info In Local Logs | `true` | `Local` 모드에서 사용자 계정 경로·SteamID64·IPv4·API 키·Bearer 토큰·비밀번호·이메일 자동 마스킹 |
+| Write Local Summary Report | `true` | `Local` 모드 세션 종료 시 `{세션ID}.summary.json` 요약 리포트 자동 생성 |
 | PostHog Host | `https://us.i.posthog.com` | PostHog 수집 호스트 (EU 클라우드는 `https://eu.i.posthog.com`) |
 | PostHog Api Key | (비움) | PostHog Project API Key (`phc_...`). 빌드 환경변수 `LOGKIT_POSTHOG_API_KEY` 또는 `GameLogger.ConfigurePostHog(...)`로 주입 |
-| Require Consent In Release | true | 릴리스 빌드 엄격 Opt-in 모드. `true`(기본)이면 `GameLogger.SetTelemetryEnabled(true)` 호출 전까지 0바이트 전송·익명 ID 미생성. `false`로 바꾸면 설정 화면 Opt-out 모드로 동작 |
-| Capture Release Exceptions | true | 릴리스 빌드에서 Unity `Error`/`Exception`을 중복 제거·PII 마스킹 후 PostHog `$exception`으로 전송 |
-| Capture Unity Logs | true | 개발/에디터 빌드에서 `Debug.Log` 계열 자동 캡처 |
+| Require Consent In Release | true | 릴리스 외부 텔레메트리(`PostHog`/`LogKit`) 엄격 Opt-in 모드. `true`(기본)이면 `GameLogger.SetTelemetryEnabled(true)` 호출 전까지 0바이트 전송·익명 ID 미생성 (`Local` 모드에는 미적용) |
+| Capture Release Exceptions | true | 릴리스 `PostHog` 모드에서 Unity `Error`/`Exception`을 중복 제거·PII 마스킹 후 `$exception`으로 전송 |
+| Capture Unity Logs | true | 개발/에디터·`Local` 모드에서 `Debug.Log` 계열 자동 캡처 |
 | Flush Interval Seconds | 5 | 큐 → 로컬 파일 기록 주기 |
 | Upload Interval Seconds | 5 | 새로 쌓인 로그를 서버로 보내는 주기. 0 이하면 종료 때만 보낸다 |
 | Upload On Quit | true | 종료 시 남은 로그 마무리 전송 |

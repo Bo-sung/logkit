@@ -32,6 +32,8 @@ namespace LogKit
         public string unityVersion = "";
         public bool isEditor;
         public string platform = "";
+        /// <summary>로컬 전용 모드에서 기록된 세션 여부. true인 세션은 추후 LogKit 모드로 전환해도 외부로 업로드하지 않는다.</summary>
+        public bool localOnly;
     }
 
     /// <summary>
