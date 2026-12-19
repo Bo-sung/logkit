@@ -7,7 +7,7 @@
 Package Manager → `Add package from git URL`:
 
 ```
-https://github.com/Bo-sung/logkit.git?path=package#v0.7.0
+https://github.com/Bo-sung/logkit.git?path=package#v0.8.2
 ```
 
 ## 사용법
@@ -101,6 +101,7 @@ GameLogger.Error("Combat", "예외 발생", payloadObj);
 | `LOGKIT_SERVER_URL` | `http://<로그 서버 IP>:5000/api/logs` | 필수. localhost 금지 |
 | `LOGKIT_UPLOAD_KEY` | 프로젝트 업로드 키 | 필수. CI에서는 **비밀값**으로 저장 |
 
+- 개발 플레이어에서 로컬 로그만 남기려면 빌드 시 `LOGKIT_DEVELOPMENT_UPLOAD=disabled`를 지정합니다(0.8.2+). 서버 주소·키를 넣지 않으며 Inspector나 `Configure` 값이 있어도 업로드하지 않습니다. 에디터 플레이 모드와 릴리스 설정에는 영향이 없습니다.
 - 두 값이 없으면 빌드가 실패합니다. 로컬에서 빌드할 때만 `LOGKIT_OPTIONAL=1`로 건너뛸 수 있습니다.
 - localhost 주소는 `LOGKIT_ALLOW_LOCALHOST=1`일 때만 허용합니다.
 - 빌드 중에 `Assets/Resources/LogKitBuildConfig.json`이 만들어지고, 빌드가 끝나면 지워집니다.

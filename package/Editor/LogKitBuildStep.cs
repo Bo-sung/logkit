@@ -24,6 +24,7 @@ namespace LogKit.EditorTools
         public const string AllowLocalhostVariable = "LOGKIT_ALLOW_LOCALHOST";
         public const string PostHogApiKeyVariable = "LOGKIT_POSTHOG_API_KEY";
         public const string PostHogHostVariable = "LOGKIT_POSTHOG_HOST";
+        public const string DevelopmentUploadVariable = "LOGKIT_DEVELOPMENT_UPLOAD";
         public const string ReleaseBackendVariable = "LOGKIT_RELEASE_BACKEND";
 
         private const string ResourcesFolderName = "Resources";
@@ -56,6 +57,15 @@ namespace LogKit.EditorTools
             CleanupConfigAsset();
 
             bool isDevelopment = IsDevelopmentBuild(report);
+            if (isDevelopment && string.Equals(Environment.GetEnvironmentVariable(DevelopmentUploadVariable),
+                "disabled", StringComparison.OrdinalIgnoreCase))
+            {
+                // Before local credential fallback: a developer machine must not re-enable CI uploads.
+                SetPendingCleanup(true);
+                WriteBuildConfigAsset(new LogKit.LogKitBuildConfig { disableDevelopmentUpload = true });
+                Debug.Log("[LogKit] Development build: local logging only; external upload disabled.");
+                return;
+            }
             bool allowLocalhost = Environment.GetEnvironmentVariable(AllowLocalhostVariable) == "1";
             string releaseBackend = (Environment.GetEnvironmentVariable(ReleaseBackendVariable) ?? string.Empty).Trim().ToLowerInvariant();
             string posthogKey = (Environment.GetEnvironmentVariable(PostHogApiKeyVariable) ?? string.Empty).Trim();

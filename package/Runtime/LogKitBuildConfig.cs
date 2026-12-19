@@ -17,6 +17,7 @@ namespace LogKit
         public string serverUrl;
         public string uploadKey;
         public string releaseBackend;
+        public bool disableDevelopmentUpload;
         public string posthogHost;
         public string posthogApiKey;
 

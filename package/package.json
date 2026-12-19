@@ -1,6 +1,6 @@
 {
   "name": "com.team.logkit",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "displayName": "LogKit",
   "description": "개발/에디터 빌드용 LogKit 로그 수집·지표·진단 창과 Steam 릴리스 빌드용 PostHog 배치 전송·에러 트래킹 패키지.",
   "unity": "6000.0",

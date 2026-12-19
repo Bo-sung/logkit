@@ -918,6 +918,26 @@ public static class LogKitContractDriver
                 devOk != null ? Describe(devOk) : "hasServerUrl=" + !string.IsNullOrEmpty(ReadStringField(devLoaded, "serverUrl")) + " hasPhKey=" + !string.IsNullOrEmpty(ReadStringField(devLoaded, "posthogApiKey")));
             InvokeHook(postprocess, step, buildReport);
 
+            string devUploadVar = ConstString(stepType, "DevelopmentUploadVariable");
+            string previousDevUpload = Environment.GetEnvironmentVariable(devUploadVar);
+            try
+            {
+                Environment.SetEnvironmentVariable(devUploadVar, "disabled");
+                Exception devOff = InvokeHook(preprocess, step, buildReport);
+                object cfg = File.Exists(configPath) ? JsonUtility.FromJson(File.ReadAllText(configPath), configType) : null;
+                Record("buildStep.developmentUploadOffExcludesCredentials",
+                    devOff == null && cfg != null && Equals(configType.GetField("disableDevelopmentUpload")?.GetValue(cfg), true)
+                    && string.IsNullOrEmpty(ReadStringField(cfg, "serverUrl"))
+                    && string.IsNullOrEmpty(ReadStringField(cfg, "uploadKey"))
+                    && string.IsNullOrEmpty(ReadStringField(cfg, "posthogApiKey")),
+                    devOff != null ? Describe(devOff) : "dev upload switch");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(devUploadVar, previousDevUpload);
+                InvokeHook(postprocess, step, buildReport);
+            }
+
             // 로컬 UserSettings/LogKitLocal.json 폴백: 환경변수 없이 릴리스/개발 빌드 모두 자동 주입
             EditorUserBuildSettings.development = false;
             ClearBuildEnvironment(optionalVariable, urlVariable, keyVariable, allowVariable);

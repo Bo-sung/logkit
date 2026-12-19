@@ -527,6 +527,10 @@ namespace LogKit
             if (config == null)
                 return;
 
+#if DEVELOPMENT_BUILD && !UNITY_EDITOR
+            // Keep the local writer, but never create an uploader for this player, even with Inspector/Configure credentials.
+            if (config.disableDevelopmentUpload) _uploadEnabled = false;
+#endif
             ApplyFallback(config.serverUrl, config.uploadKey, ConfigSource.BuildConfig);
             if (!string.IsNullOrWhiteSpace(config.posthogApiKey) && string.IsNullOrWhiteSpace(_posthogApiKey))
                 _posthogApiKey = config.posthogApiKey.Trim();
