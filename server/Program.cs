@@ -67,6 +67,8 @@ public static class Program
         builder.Services.Configure<Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions>(kestrel =>
         {
             kestrel.Limits.MaxRequestBodySize = options.MaxBodyBytes;
+            // 선택 세션 일괄 다운로드(GET /api/downloads/sessions.*)가 수백 건 이상의 세션 ID를 받을 수 있게 여유를 둔다.
+            kestrel.Limits.MaxRequestLineSize = 65536;
         });
 
         WebApplication app = builder.Build();
@@ -365,8 +367,18 @@ public static class Program
             return Results.NotFound();
         }
 
-        // 큰 세션(100MB 이상)도 메모리에 올리지 않고 파일을 그대로 흘려 보낸다
-        return StreamStorageFile(store.SessionCsvPath(sessionId), "text/csv; charset=utf-8", sessionId + ".csv");
+        // 큰 세션(100MB 이상)도 메모리에 올리지 않고 파일을 그대로 흘려 보낸다.
+        // 응답 압축이 Content-Length를 지우더라도 브라우저가 진행률을 계산할 수 있게 원본 크기를 헤더에 남긴다.
+        string path = store.SessionCsvPath(sessionId);
+        if (File.Exists(path))
+        {
+            long length = new FileInfo(path).Length;
+            context.Response.Headers["X-LogKit-Sessions"] = "1";
+            context.Response.Headers["X-LogKit-Files"] = "1";
+            context.Response.Headers["X-LogKit-Source-Bytes"] = length.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            context.Response.Headers["X-LogKit-Compressed"] = "0";
+        }
+        return StreamStorageFile(path, "text/csv; charset=utf-8", sessionId + ".csv");
     }
 
     /// <summary>
@@ -386,9 +398,16 @@ public static class Program
         }
 
         byte[]? bytes = store.ReadRawMerged(sessionId);
-        return bytes is null
-            ? Results.NotFound()
-            : Results.File(bytes, "application/gzip", sessionId + ".jsonl.gz");
+        if (bytes is null)
+        {
+            return Results.NotFound();
+        }
+
+        context.Response.Headers["X-LogKit-Sessions"] = "1";
+        context.Response.Headers["X-LogKit-Files"] = "1";
+        context.Response.Headers["X-LogKit-Source-Bytes"] = bytes.Length.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        context.Response.Headers["X-LogKit-Compressed"] = "0";
+        return Results.File(bytes, "application/gzip", sessionId + ".jsonl.gz");
     }
 
     /// <summary>

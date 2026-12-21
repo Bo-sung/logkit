@@ -29,6 +29,7 @@ header { display: flex; align-items: center; gap: 12px; padding: 10px 16px;
 .brand { font-weight: 700; font-size: 15px; letter-spacing: 1px; }
 .brand span { color: var(--accent); font-size: 11px; margin-left: 6px; }
 .status { color: var(--muted); font-size: 12px; }
+.status.ok { color: var(--ok); }
 .status.err { color: var(--err); }
 .spacer { flex: 1; }
 .keybox { display: flex; gap: 6px; }
@@ -38,10 +39,39 @@ input, select, button {
 }
 input:focus, select:focus { outline: 1px solid var(--accent); }
 button { cursor: pointer; }
-button:hover { border-color: var(--accent); }
-button.danger:hover { border-color: var(--err); color: var(--err); }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .45; cursor: not-allowed; }
+button.danger:hover:not(:disabled) { border-color: var(--err); color: var(--err); }
 main { max-width: 1400px; margin: 0 auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 14px; }
 .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+.dlbox { position: sticky; top: 52px; z-index: 4; box-shadow: 0 6px 18px rgba(0, 0, 0, .35); border-left: 4px solid var(--accent); }
+.dlbox.ok { border-color: var(--ok); }
+.dlbox.err { border-color: var(--err); }
+.dlbox.cancel { border-color: var(--warn); }
+.dlhead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dlbadge { border-radius: 4px; font-size: 11px; font-weight: 700; padding: 2px 7px; letter-spacing: .3px; }
+.dlbadge.busy { background: rgba(79, 140, 255, .2); color: var(--accent); }
+.dlbadge.ok { background: rgba(63, 185, 80, .2); color: var(--ok); }
+.dlbadge.err { background: rgba(248, 81, 73, .2); color: var(--err); }
+.dlbadge.cancel { background: rgba(210, 153, 34, .2); color: var(--warn); }
+.dlmeta { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.dlbar { position: relative; height: 6px; margin-top: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 99px; overflow: hidden; }
+.dlfill { height: 100%; width: 0%; background: var(--accent); transition: width .15s linear; border-radius: 99px; }
+.dlbox.ok .dlfill { background: var(--ok); }
+.dlbox.err .dlfill { background: var(--err); }
+.dlbox.cancel .dlfill { background: var(--warn); }
+.dlfill.indet { width: 35% !important; position: absolute; left: 0; animation: dlslide 1.2s ease-in-out infinite; }
+@keyframes dlslide { 0% { transform: translateX(-110%); } 100% { transform: translateX(310%); } }
+.dlhist { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; max-height: 180px; overflow: auto; }
+.dlhist-item { display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: 12px; border-bottom: 1px solid rgba(42, 46, 55, .5); flex-wrap: wrap; }
+.dlhist-item:last-child { border-bottom: 0; }
+.selbar { padding: 8px 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
+.selbar.has-sel { border-color: rgba(79, 140, 255, .6); background: rgba(79, 140, 255, .07); }
+.selinfo { font-size: 12px; color: var(--muted); }
+.selbar.has-sel .selinfo { color: var(--text); font-weight: 600; }
+th.selcol, td.selcol { width: 32px; text-align: center; padding: 5px 6px; }
+tbody tr.checked { background: rgba(79, 140, 255, .08); }
+tbody tr.sel { background: rgba(79, 140, 255, .16); }
 .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
 .row:last-child { margin-bottom: 0; }
 .muted { color: var(--muted); }
@@ -102,6 +132,20 @@ nav.pages b { color: var(--text); font-weight: 600; }
   </div>
 </header>
 <main>
+  <section class="card dlbox" id="dlbox" hidden aria-live="polite">
+    <div class="dlhead">
+      <span id="dlbadge" class="dlbadge busy">추출 중</span>
+      <b id="dltitle"></b>
+      <span id="dlmeta" class="dlmeta"></span>
+      <span class="spacer"></span>
+      <button id="dlhistbtn" hidden>추출 이력 <span id="dlhistcount" class="muted"></span></button>
+      <button id="dlcancel" class="danger" hidden>취소</button>
+      <button id="dlhide" hidden>닫기</button>
+    </div>
+    <div class="dlbar"><div id="dlfill" class="dlfill"></div></div>
+    <div id="dlhist" class="dlhist" hidden></div>
+  </section>
+
   <section class="card">
     <div class="row">
       <select id="project" style="min-width:120px" title="프로젝트"></select>
@@ -131,9 +175,18 @@ nav.pages b { color: var(--text); font-weight: 600; }
       </select>
       <span id="scount" class="muted"></span>
     </div>
+    <div class="row selbar" id="selbar">
+      <span id="selinfo" class="selinfo">체크박스로 원하는 세션을 선택해 내려받을 수 있습니다 (Shift+클릭 범위 선택)</span>
+      <button id="dlselcsv" disabled>선택 통합 CSV</button>
+      <button id="dlselzipcsv" disabled>선택 CSV ZIP</button>
+      <button id="dlselzipraw" disabled>선택 RAW ZIP</button>
+      <span class="spacer"></span>
+      <button id="selnoeditor" title="현재 표시된 목록에서 에디터 세션을 제외한 모든 세션을 선택합니다">에디터 제외 선택</button>
+      <button id="selclear" disabled>선택 해제</button>
+    </div>
     <div class="tablewrap">
       <table>
-        <thead><tr><th>시작(로컬)</th><th>종료(로컬)</th><th>플랫폼</th><th>버전</th><th>지속</th><th>로그</th><th>경고</th><th>오류</th><th>예외</th><th>상태</th><th>세션 ID</th></tr></thead>
+        <thead><tr><th class="selcol"><input type="checkbox" id="sall" title="현재 목록 전체 선택/해제"></th><th>시작(로컬)</th><th>종료(로컬)</th><th>플랫폼</th><th>버전</th><th>지속</th><th>로그</th><th>경고</th><th>오류</th><th>예외</th><th>상태</th><th>세션 ID</th></tr></thead>
         <tbody id="sbody"></tbody>
       </table>
       <div id="sempty" class="empty" hidden>해당 월에 세션이 없습니다.</div>
@@ -203,6 +256,12 @@ const LIMIT = 500;
 const PROJECT_STORE = "logkit.gm.project";
 const DL_EXCLUDE_EDITOR_STORE = "logkit.dl.excludeEditor";
 const state = { month: null, session: null, offset: 0, matched: 0, version: "", project: "" };
+const selectedIds = new Set();
+const sessionIndex = new Map();
+let visibleSessions = [];
+let lastCheckedIndex = -1;
+let activeDownload = null;
+const dlHistory = [];
 // 서버가 알려 주는 권한과 휴지통 보관 정책. 기본값은 "수정 가능 · 7일 보관".
 let canMutate = true;
 let trashRetentionDays = 7;
@@ -219,12 +278,92 @@ function esc(s) {
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 function getKey() { return localStorage.getItem(KEY_STORE) || ""; }
-function setStatus(text, isErr) {
+function setStatus(text, isErr, isOk) {
   const el = $("status");
   el.textContent = text;
-  el.className = isErr ? "status err" : "status";
+  el.className = isErr ? "status err" : (isOk ? "status ok" : "status");
 }
 function showError(err) { setStatus(String((err && err.message) || err), true); }
+function fmtBytes(bytes) {
+  bytes = Number(bytes) || 0;
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+  if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+  return (bytes / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+}
+function fmtElapsed(ms) {
+  const s = Math.max(0, ms / 1000);
+  return s < 60 ? s.toFixed(1) + "초" : Math.floor(s / 60) + "분 " + Math.round(s % 60) + "초";
+}
+function nowClock() {
+  return new Date().toLocaleTimeString("sv-SE");
+}
+const DL_BUTTON_IDS = ["dlmonthcsv", "dlmonthzipcsv", "dlmonthzipraw", "dlselcsv", "dlselzipcsv", "dlselzipraw", "dcsv", "draw"];
+function setDownloadButtonsBusy(busy) {
+  for (const id of DL_BUTTON_IDS) {
+    const btn = $(id);
+    if (!btn) continue;
+    if (busy) {
+      btn.disabled = true;
+    } else if (id.startsWith("dlsel")) {
+      btn.disabled = selectedIds.size === 0;
+    } else {
+      btn.disabled = false;
+    }
+  }
+}
+function setDlBanner(kind, badgeText, title, meta, pct, indet) {
+  const box = $("dlbox");
+  box.hidden = false;
+  box.className = "card dlbox " + kind;
+  const badge = $("dlbadge");
+  badge.className = "dlbadge " + kind;
+  badge.textContent = badgeText;
+  $("dltitle").textContent = title;
+  $("dlmeta").textContent = meta;
+  const fill = $("dlfill");
+  fill.className = indet ? "dlfill indet" : "dlfill";
+  fill.style.width = indet ? "" : (Math.max(0, Math.min(100, pct || 0)) + "%");
+  $("dlcancel").hidden = kind !== "busy";
+  $("dlhide").hidden = kind === "busy";
+}
+function pushDlHistory(kind, badgeText, name, detail) {
+  dlHistory.unshift({ time: nowClock(), kind, badgeText, name, detail });
+  if (dlHistory.length > 10) dlHistory.length = 10;
+  $("dlhistbtn").hidden = dlHistory.length === 0;
+  $("dlhistcount").textContent = "(" + dlHistory.length + ")";
+  renderDlHistory();
+}
+function renderDlHistory() {
+  const el = $("dlhist");
+  el.innerHTML = dlHistory.map((h) =>
+    '<div class="dlhist-item">' +
+    '<span class="muted">' + esc(h.time) + "</span>" +
+    '<span class="dlbadge ' + esc(h.kind) + '">' + esc(h.badgeText) + "</span>" +
+    "<b>" + esc(h.name) + "</b>" +
+    '<span class="muted">' + esc(h.detail) + "</span></div>"
+  ).join("");
+}
+async function readHttpErrorDetail(res) {
+  try {
+    const raw = (await res.text()).trim();
+    if (!raw) return "";
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.error) return String(parsed.error);
+    } catch (_) {}
+    return raw.slice(0, 140);
+  } catch (_) {
+    return "";
+  }
+}
+function describeHttpFailure(status, detail) {
+  if (status === 401) return "인증 실패 (HTTP 401) — API 키를 확인하세요";
+  if (status === 403) return "권한 부족 (HTTP 403) — 열람 권한이 있는 키가 필요합니다";
+  if (status === 404) return "내려받을 로그가 없습니다 (HTTP 404)" + (detail ? " · " + detail : "");
+  if (status === 400) return "잘못된 요청 (HTTP 400)" + (detail ? " · " + detail : "");
+  return "다운로드 실패 (HTTP " + status + ")" + (detail ? " · " + detail : "");
+}
 async function api(path, opts = {}) {
   opts.headers = Object.assign({ "X-Api-Key": getKey() }, opts.headers || {});
   const res = await fetch(path, opts);
@@ -263,37 +402,206 @@ function fileNameFrom(res, fallbackName) {
   const plain = cd.match(/filename\s*=\s*"?([^";]+)"?/i);
   return plain ? plain[1].trim() : fallbackName;
 }
-async function downloadFile(url, fallbackName) {
-  let objectUrl = null;
+async function downloadFile(url, fallbackName, label) {
+  if (activeDownload) {
+    setStatus("이미 로그 추출이 진행 중입니다. 완료되거나 취소한 뒤 다시 시도하세요.", true);
+    return;
+  }
+  const title = label || fallbackName;
+  const controller = new AbortController();
+  const startedAt = performance.now();
+  let phase = "서버에서 대상 세션 확인 및 스트림 준비 중…";
+  let received = 0;
+  let contentLength = 0;
+  let sourceBytes = 0;
+  let sessionCount = 0;
+  let requestedCount = 0;
+  let fileCount = 0;
+  let compressed = false;
+  let downloadName = fallbackName;
+  let lastPaint = 0;
+  let writable = null;
+
+  const progressText = () => {
+    const elapsedMs = performance.now() - startedAt;
+    const parts = [];
+    if (sessionCount > 0) {
+      parts.push(num(sessionCount) + "세션" + (fileCount > 0 && fileCount !== sessionCount ? " (" + num(fileCount) + "파일)" : ""));
+    }
+    if (received > 0) {
+      if (contentLength > 0) {
+        const pct = Math.min(100, Math.round((received * 100) / contentLength));
+        parts.push(pct + "%");
+        parts.push(fmtBytes(received) + " / " + fmtBytes(contentLength));
+      } else if (sourceBytes > 0 && !compressed) {
+        const pct = Math.min(99, Math.round((received * 100) / sourceBytes));
+        parts.push("약 " + pct + "%");
+        parts.push(fmtBytes(received) + " / 약 " + fmtBytes(sourceBytes));
+      } else if (sourceBytes > 0 && compressed) {
+        parts.push(fmtBytes(received) + " 수신 (원본 " + fmtBytes(sourceBytes) + " 압축 중)");
+      } else {
+        parts.push(fmtBytes(received) + " 수신");
+      }
+      if (elapsedMs >= 300) {
+        parts.push(fmtBytes((received * 1000) / elapsedMs) + "/s");
+      }
+    } else {
+      parts.push(phase);
+    }
+    parts.push(fmtElapsed(elapsedMs));
+    return parts.join(" · ");
+  };
+
+  const paintProgress = (force) => {
+    const now = performance.now();
+    if (!force && now - lastPaint < 120) return;
+    lastPaint = now;
+    let pct = 0;
+    let indet = true;
+    if (received > 0 && contentLength > 0) {
+      pct = Math.min(100, Math.round((received * 100) / contentLength));
+      indet = false;
+    } else if (received > 0 && sourceBytes > 0 && !compressed) {
+      pct = Math.min(99, Math.round((received * 100) / sourceBytes));
+      indet = false;
+    }
+    const meta = progressText();
+    setDlBanner("busy", "추출 중", title, meta, pct, indet);
+    setStatus("추출 중 — " + title + " (" + meta + ")");
+  };
+
+  activeDownload = { controller, title };
+  setDownloadButtonsBusy(true);
+  paintProgress(true);
+  const ticker = setInterval(() => paintProgress(true), 250);
+
   try {
-    const res = await fetch(url, { headers: { "X-Api-Key": getKey() } });
-    if (!res.ok) throw new Error("다운로드 실패 — HTTP " + res.status);
-    const downloadName = fileNameFrom(res, fallbackName);
-    // 큰 일괄 다운로드는 브라우저 메모리에 통째로 올리지 않고 파일로 흘려 저장한다(Chromium 계열).
+    const res = await fetch(url, { headers: { "X-Api-Key": getKey() }, signal: controller.signal });
+    if (!res.ok) {
+      const detail = await readHttpErrorDetail(res);
+      throw new Error(describeHttpFailure(res.status, detail));
+    }
+
+    downloadName = fileNameFrom(res, fallbackName);
+    contentLength = Number(res.headers.get("Content-Length")) || 0;
+    sessionCount = Number(res.headers.get("X-LogKit-Sessions")) || 0;
+    requestedCount = Number(res.headers.get("X-LogKit-Requested-Sessions")) || 0;
+    fileCount = Number(res.headers.get("X-LogKit-Files")) || 0;
+    sourceBytes = Number(res.headers.get("X-LogKit-Source-Bytes")) || 0;
+    compressed = res.headers.get("X-LogKit-Compressed") === "1";
+
+    phase = "스트림 수신 중…";
+    paintProgress(true);
+
+    let savedDirect = false;
+    // 큰 일괄 다운로드는 브라우저 메모리에 통째로 올리지 않고 파일로 흘려 저장한다(HTTPS/localhost Chromium 계열).
     if (window.showSaveFilePicker && res.body) {
+      let handle = null;
       try {
-        const handle = await window.showSaveFilePicker({ suggestedName: downloadName });
-        const writable = await handle.createWritable();
-        await res.body.pipeTo(writable);
-        setStatus("다운로드 완료 — " + downloadName);
-        return;
-      } catch (err) {
-        if (err && err.name === "AbortError") { setStatus("다운로드 취소"); return; }
-        // 파일 선택 전에 실패했으면 아래 blob 방식이 본문을 그대로 받을 수 있다.
-        // 전송 도중 실패했으면 blob 시도도 실패로 끝나 오류가 표시된다.
+        phase = "저장 위치 선택 대기 중…";
+        paintProgress(true);
+        handle = await window.showSaveFilePicker({ suggestedName: downloadName });
+      } catch (pickerErr) {
+        if (pickerErr && pickerErr.name === "AbortError") {
+          controller.abort();
+          const elapsed = fmtElapsed(performance.now() - startedAt);
+          setDlBanner("cancel", "취소됨", title, "파일 저장 대화상자에서 취소했습니다 · " + elapsed, 0, false);
+          setStatus("추출 취소됨 — " + title);
+          pushDlHistory("cancel", "취소", downloadName, "저장 취소 · " + elapsed);
+          return;
+        }
+        handle = null;
+      }
+
+      if (handle) {
+        writable = await handle.createWritable();
+        const reader = res.body.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength) {
+            await writable.write(value);
+            received += value.byteLength;
+            paintProgress(false);
+          }
+        }
+        await writable.close();
+        writable = null;
+        savedDirect = true;
       }
     }
-    const blob = await res.blob();
-    objectUrl = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = objectUrl;
-    a.download = downloadName;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setStatus("다운로드 시작 — " + a.download);
-  } catch (err) { showError(err); }
-  finally { if (objectUrl) URL.revokeObjectURL(objectUrl); }
+
+    if (!savedDirect) {
+      let blob;
+      if (res.body && res.body.getReader) {
+        const reader = res.body.getReader();
+        const chunks = [];
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength) {
+            chunks.push(value);
+            received += value.byteLength;
+            paintProgress(false);
+          }
+        }
+        phase = "파일 저장 준비 중…";
+        paintProgress(true);
+        blob = new Blob(chunks, { type: res.headers.get("Content-Type") || "application/octet-stream" });
+      } else {
+        blob = await res.blob();
+        received = blob.size;
+      }
+
+      const objectUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objectUrl;
+      a.download = downloadName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      // 대용량 Blob이 브라우저에 완전히 전달되기 전에 해제되지 않도록 지연 정리한다.
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+    }
+
+    const elapsed = fmtElapsed(performance.now() - startedAt);
+    const summaryParts = [];
+    if (sessionCount > 0) {
+      summaryParts.push(num(sessionCount) + "세션" + (fileCount > 0 && fileCount !== sessionCount ? " (" + num(fileCount) + "파일)" : ""));
+    }
+    if (requestedCount > sessionCount && sessionCount > 0) {
+      summaryParts.push("요청 " + num(requestedCount) + "건 중 " + num(requestedCount - sessionCount) + "건 파일 없음");
+    }
+    summaryParts.push(fmtBytes(received));
+    summaryParts.push(elapsed);
+    summaryParts.push(savedDirect ? "디스크 저장 완료" : "브라우저 다운로드 전달 완료");
+    const doneDetail = summaryParts.join(" · ");
+    setDlBanner("ok", "성공", downloadName, doneDetail, 100, false);
+    setStatus("추출 성공 — " + downloadName + " (" + fmtBytes(received) + " · " + elapsed + ")", false, true);
+    pushDlHistory("ok", "성공", downloadName, doneDetail);
+  } catch (err) {
+    if (writable) {
+      try { await writable.abort(); } catch (_) {}
+      writable = null;
+    }
+    const elapsed = fmtElapsed(performance.now() - startedAt);
+    if (err && err.name === "AbortError") {
+      const cancelDetail = (received > 0 ? fmtBytes(received) + " 수신 후 취소 · " : "요청 취소 · ") + elapsed;
+      setDlBanner("cancel", "취소됨", title, cancelDetail, 0, false);
+      setStatus("추출 취소됨 — " + title);
+      pushDlHistory("cancel", "취소", downloadName, cancelDetail);
+    } else {
+      const msg = String((err && err.message) || err || "알 수 없는 오류");
+      const failDetail = msg + (received > 0 ? " (" + fmtBytes(received) + " 수신 시점)" : "") + " · " + elapsed;
+      setDlBanner("err", "실패", title, failDetail, 100, false);
+      setStatus("추출 실패 — " + msg, true);
+      pushDlHistory("err", "실패", downloadName, failDetail);
+    }
+  } finally {
+    clearInterval(ticker);
+    activeDownload = null;
+    setDownloadButtonsBusy(false);
+  }
 }
 // 월 일괄 내려받기는 현재 프로젝트 선택과 에디터 제외 옵션을 넘긴다(프로젝트 열람 키면 서버가 고정한다).
 function monthDownloadPath(suffix, format) {
@@ -303,6 +611,72 @@ function monthDownloadPath(suffix, format) {
   if ($("dlexcludeeditor").checked) p.set("excludeEditor", "true");
   const qs = p.toString();
   return "/api/downloads/months/" + encodeURIComponent(state.month) + suffix + (qs ? "?" + qs : "");
+}
+function selectedDownloadPath(suffix, format) {
+  const ids = Array.from(selectedIds);
+  const p = new URLSearchParams();
+  p.set("ids", ids.join(","));
+  if (format) p.set("format", format);
+  if (state.month) p.set("month", state.month);
+  return "/api/downloads/sessions" + suffix + "?" + p.toString();
+}
+function startSelectedDownload(suffix, format, kindLabel) {
+  const count = selectedIds.size;
+  if (count === 0) return;
+  if (count > 2000) {
+    setDlBanner("err", "실패", kindLabel, "한 번에 최대 2,000세션까지 선택해 내려받을 수 있습니다 (현재 " + num(count) + "세션)", 100, false);
+    setStatus("선택 한도 초과 — 최대 2,000세션까지 내려받을 수 있습니다", true);
+    return;
+  }
+  const ext = format ? "." + format + ".zip" : ".csv";
+  const prefix = state.month ? "logkit-" + state.month + "-selected-" : "logkit-selected-";
+  const fallback = prefix + count + "sessions" + ext;
+  downloadFile(selectedDownloadPath(suffix, format), fallback, "선택 " + num(count) + "세션 " + kindLabel);
+}
+function clearSelection() {
+  selectedIds.clear();
+  lastCheckedIndex = -1;
+  updateSelectionUi();
+}
+function updateSelectionUi() {
+  const count = selectedIds.size;
+  let visibleChecked = 0;
+  for (const s of visibleSessions) {
+    if (selectedIds.has(s.sessionId)) visibleChecked++;
+  }
+  const allBox = $("sall");
+  if (allBox) {
+    allBox.disabled = visibleSessions.length === 0;
+    allBox.checked = visibleSessions.length > 0 && visibleChecked === visibleSessions.length;
+    allBox.indeterminate = visibleChecked > 0 && visibleChecked < visibleSessions.length;
+  }
+  let totalRows = 0;
+  for (const id of selectedIds) {
+    const meta = sessionIndex.get(id);
+    if (meta) totalRows += Number(meta.total) || 0;
+  }
+  const bar = $("selbar");
+  bar.className = count > 0 ? "row selbar has-sel" : "row selbar";
+  if (count === 0) {
+    $("selinfo").textContent = "체크박스로 원하는 세션을 선택해 내려받을 수 있습니다 (Shift+클릭 범위 선택)";
+  } else {
+    const hiddenCount = count - visibleChecked;
+    $("selinfo").textContent = "선택 " + num(count) + "세션"
+      + (totalRows > 0 ? " (총 " + num(totalRows) + "행)" : "")
+      + (hiddenCount > 0 ? " · 현재 필터 밖 " + num(hiddenCount) + "건 포함" : "");
+  }
+  const disableSel = count === 0 || Boolean(activeDownload);
+  $("dlselcsv").disabled = disableSel;
+  $("dlselzipcsv").disabled = disableSel;
+  $("dlselzipraw").disabled = disableSel;
+  $("selclear").disabled = count === 0;
+  document.querySelectorAll("#sbody tr").forEach((tr) => {
+    const cb = tr.querySelector(".srowchk");
+    if (!cb) return;
+    const isChecked = selectedIds.has(cb.dataset.id);
+    cb.checked = isChecked;
+    tr.classList.toggle("checked", isChecked);
+  });
 }
 function num(n) { return Number(n || 0).toLocaleString(); }
 function fmtNum(n) {
@@ -389,7 +763,13 @@ async function loadMonths(keep) {
     sel.appendChild(o);
   }
   if (keep && data.months.some((m) => m.month === keep)) sel.value = keep;
-  state.month = sel.value || null;
+  const nextMonth = sel.value || null;
+  if (nextMonth !== state.month) {
+    selectedIds.clear();
+    sessionIndex.clear();
+    lastCheckedIndex = -1;
+  }
+  state.month = nextMonth;
   const cur = data.months.find((m) => m.month === state.month);
   $("monthstats").innerHTML = cur
     ? "세션 <b>" + num(cur.sessions) + "</b> · 로그 <b>" + num(cur.total) + "</b>" +
@@ -403,9 +783,11 @@ async function loadMonths(keep) {
 async function loadSessions() {
   const seq = ++loadSeq;
   if (!state.month) {
+    visibleSessions = [];
     $("sbody").innerHTML = "";
     $("scount").textContent = "";
     $("sempty").hidden = false;
+    updateSelectionUi();
     return;
   }
   try {
@@ -430,12 +812,17 @@ async function loadSessions() {
     $("dmetrics").innerHTML = "";
     const body = $("sbody");
     body.innerHTML = "";
-    $("sempty").hidden = data.sessions.length > 0;
+    visibleSessions = data.sessions || [];
+    lastCheckedIndex = -1;
+    $("sempty").hidden = visibleSessions.length > 0;
     $("scount").textContent = num(data.count) + "세션";
-    for (const s of data.sessions) {
+    visibleSessions.forEach((s, idx) => {
+      sessionIndex.set(s.sessionId, s);
       const tr = document.createElement("tr");
-      tr.className = "click";
+      const checked = selectedIds.has(s.sessionId);
+      tr.className = checked ? "click checked" : "click";
       tr.innerHTML =
+        '<td class="selcol"><input type="checkbox" class="srowchk" data-id="' + esc(s.sessionId) + '"' + (checked ? " checked" : "") + "></td>" +
         "<td>" + esc(toLocal(s.dateUtc)) + "</td>" +
         "<td>" + esc(endLocal(s.dateUtc, s.durationSec, true)) + "</td>" +
         "<td>" + esc(s.platform) + (s.isEditor ? ' <span class="badge ed">에디터</span>' : "") + "</td>" +
@@ -447,13 +834,41 @@ async function loadSessions() {
         '<td class="x">' + (s.exceptions ? num(s.exceptions) : "") + "</td>" +
         "<td>" + (s.endedCleanly ? '<span class="badge ok">정상</span>' : '<span class="badge crash">비정상</span>') + "</td>" +
         '<td class="id">' + esc(s.sessionId) + "</td>";
+      const cb = tr.querySelector(".srowchk");
+      const selCell = tr.querySelector(".selcol");
+      const applyCheck = (targetChecked, shift) => {
+        if (shift && lastCheckedIndex >= 0 && lastCheckedIndex < visibleSessions.length) {
+          const from = Math.min(lastCheckedIndex, idx);
+          const to = Math.max(lastCheckedIndex, idx);
+          for (let i = from; i <= to; i++) {
+            if (targetChecked) selectedIds.add(visibleSessions[i].sessionId);
+            else selectedIds.delete(visibleSessions[i].sessionId);
+          }
+        } else {
+          if (targetChecked) selectedIds.add(s.sessionId);
+          else selectedIds.delete(s.sessionId);
+        }
+        lastCheckedIndex = idx;
+        updateSelectionUi();
+      };
+      cb.onclick = (ev) => {
+        ev.stopPropagation();
+        applyCheck(cb.checked, ev.shiftKey);
+      };
+      selCell.onclick = (ev) => {
+        ev.stopPropagation();
+        if (ev.target === cb) return;
+        cb.checked = !cb.checked;
+        applyCheck(cb.checked, ev.shiftKey);
+      };
       tr.onclick = () => {
         document.querySelectorAll("#sbody tr").forEach((r) => r.classList.remove("sel"));
         tr.classList.add("sel");
         openSession(s.sessionId).catch(showError);
       };
       body.appendChild(tr);
-    }
+    });
+    updateSelectionUi();
     await loadMonthMetrics();
   } catch (err) {
     if (seq === loadSeq) showError(err);
@@ -660,10 +1075,12 @@ async function connect() {
 $("connect").onclick = connect;
 $("key").addEventListener("keydown", (ev) => { if (ev.key === "Enter") connect(); });
 $("refresh").onclick = () => connect();
-$("month").onchange = async () => { state.month = $("month").value || null; await loadSessions(); setStatus("연결됨 — " + (state.month || "데이터 없음")); };
+$("month").onchange = async () => { state.month = $("month").value || null; clearSelection(); sessionIndex.clear(); await loadSessions(); setStatus("연결됨 — " + (state.month || "데이터 없음")); };
 $("project").onchange = async () => {
   state.project = $("project").value;
   try { localStorage.setItem(PROJECT_STORE, state.project); } catch (_) {}
+  clearSelection();
+  sessionIndex.clear();
   await loadMonths(state.month);
   await loadSessions();
   setStatus("연결됨 — " + (state.project || "전체 프로젝트") + " / " + (state.month || "데이터 없음"));
@@ -683,19 +1100,44 @@ for (const l of ["Info", "Warning", "Error", "Assert", "Exception"]) $("lv-" + l
 $("dprev").onclick = () => { state.offset = Math.max(0, state.offset - LIMIT); loadDetail(); };
 $("dnext").onclick = () => { state.offset = state.offset + LIMIT; loadDetail(); };
 $("dclose").onclick = () => { $("detail").hidden = true; state.session = null; };
-$("dcsv").onclick = () => state.session && downloadFile("/api/sessions/" + encodeURIComponent(state.session) + "/csv", state.session + ".csv");
-$("draw").onclick = () => state.session && downloadFile("/api/sessions/" + encodeURIComponent(state.session) + "/raw", state.session + ".jsonl.gz");
+$("dcsv").onclick = () => state.session && downloadFile("/api/sessions/" + encodeURIComponent(state.session) + "/csv", state.session + ".csv", "세션 CSV (" + state.session + ")");
+$("draw").onclick = () => state.session && downloadFile("/api/sessions/" + encodeURIComponent(state.session) + "/raw", state.session + ".jsonl.gz", "세션 RAW (" + state.session + ")");
 $("dlexcludeeditor").onchange = () => {
   try { localStorage.setItem(DL_EXCLUDE_EDITOR_STORE, $("dlexcludeeditor").checked ? "1" : "0"); } catch (_) {}
 };
-$("dlmonthcsv").onclick = () => state.month && downloadFile(monthDownloadPath(".csv"), "logkit-" + state.month + ".csv");
-$("dlmonthzipcsv").onclick = () => state.month && downloadFile(monthDownloadPath(".zip", "csv"), "logkit-" + state.month + "-csv.zip");
-$("dlmonthzipraw").onclick = () => state.month && downloadFile(monthDownloadPath(".zip", "raw"), "logkit-" + state.month + "-raw.zip");
+$("dlmonthcsv").onclick = () => state.month && downloadFile(monthDownloadPath(".csv"), "logkit-" + state.month + ".csv", "이 달 통합 CSV (" + state.month + ")");
+$("dlmonthzipcsv").onclick = () => state.month && downloadFile(monthDownloadPath(".zip", "csv"), "logkit-" + state.month + "-csv.zip", "이 달 전체 CSV ZIP (" + state.month + ")");
+$("dlmonthzipraw").onclick = () => state.month && downloadFile(monthDownloadPath(".zip", "raw"), "logkit-" + state.month + "-raw.zip", "이 달 전체 RAW ZIP (" + state.month + ")");
+$("dlcancel").onclick = () => { if (activeDownload) activeDownload.controller.abort(); };
+$("dlhide").onclick = () => { $("dlbox").hidden = true; };
+$("dlhistbtn").onclick = () => { $("dlhist").hidden = !$("dlhist").hidden; };
+$("sall").onchange = () => {
+  const checked = $("sall").checked;
+  for (const s of visibleSessions) {
+    if (checked) selectedIds.add(s.sessionId);
+    else selectedIds.delete(s.sessionId);
+  }
+  lastCheckedIndex = -1;
+  updateSelectionUi();
+};
+$("selnoeditor").onclick = () => {
+  selectedIds.clear();
+  for (const s of visibleSessions) {
+    if (!s.isEditor) selectedIds.add(s.sessionId);
+  }
+  lastCheckedIndex = -1;
+  updateSelectionUi();
+};
+$("selclear").onclick = clearSelection;
+$("dlselcsv").onclick = () => startSelectedDownload(".csv", null, "통합 CSV");
+$("dlselzipcsv").onclick = () => startSelectedDownload(".zip", "csv", "CSV ZIP");
+$("dlselzipraw").onclick = () => startSelectedDownload(".zip", "raw", "RAW ZIP");
 $("ddel").onclick = async () => {
   const id = state.session;
   if (!id || !confirm("세션 " + id + " 을 휴지통으로 옮깁니다. 휴지통에서 7일 안에 복원할 수 있습니다. 계속할까요?")) return;
   try {
     await api("/api/sessions/" + encodeURIComponent(id), { method: "DELETE" });
+    selectedIds.delete(id);
     setStatus("휴지통으로 이동 — " + id);
     await refreshAll();
   } catch (err) { setStatus(String(err.message || err), true); }
@@ -708,6 +1150,8 @@ $("delmonth").onclick = async () => {
   try {
     const res = await api("/api/months/" + month, { method: "DELETE" });
     const data = await res.json();
+    clearSelection();
+    sessionIndex.clear();
     setStatus("휴지통으로 이동 — " + data.month + " (세션 " + data.deletedSessions + "건)");
     await refreshAll();
   } catch (err) { setStatus(String(err.message || err), true); }

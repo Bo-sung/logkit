@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Compression;
 using System.Text;
 using Microsoft.AspNetCore.Http.Features;
@@ -6,7 +7,7 @@ using System.Text.RegularExpressions;
 namespace LogServer;
 
 /// <summary>
-/// 월 단위 일괄 내려받기. 선택한 월(과 프로젝트)의 세션 로그를 ZIP 한 파일로 묶거나,
+/// 월 단위 및 선택 세션 일괄 내려받기. 선택한 월(과 프로젝트) 또는 지정한 세션 ID 목록의 로그를 ZIP 한 파일로 묶거나,
 /// 세션별 CSV를 session_id 열을 붙여 하나의 CSV로 합쳐 돌려준다.
 /// 모두 GET 조회라 열람 키로도 받을 수 있고, 프로젝트 열람 키면 그 프로젝트로 범위가 고정된다.
 /// 파일은 응답 스트림에 흘려 보내므로 세션 CSV·원문을 통째로 메모리에 올리지 않는다.
@@ -19,6 +20,7 @@ public static class BulkDownloadEndpoints
     private static readonly UTF8Encoding _utf8Bom = new(true);
     private const string CsvCrlf = "\r\n";
     private const int CopyBufferSize = 64 * 1024;
+    private const int MaxSelectedSessions = 2000;
 
     /// <summary>다운로드 항목 하나. ZIP 안의 이름과 실제 파일 경로를 짝짓는다.</summary>
     private sealed record BulkEntry(string EntryName, string Path);
@@ -28,6 +30,8 @@ public static class BulkDownloadEndpoints
     {
         app.MapGet("/api/downloads/months/{month}.zip", HandleMonthZipAsync);
         app.MapGet("/api/downloads/months/{month}.csv", HandleMonthCsvAsync);
+        app.MapGet("/api/downloads/sessions.zip", HandleSelectedZipAsync);
+        app.MapGet("/api/downloads/sessions.csv", HandleSelectedCsvAsync);
     }
 
     /// <summary>
@@ -95,67 +99,18 @@ public static class BulkDownloadEndpoints
         }
 
         string fileName = DownloadFileName(month, effectiveProject, skipEditor, normalized + ".zip");
-        context.Response.StatusCode = StatusCodes.Status200OK;
-        context.Response.ContentType = "application/zip";
-        context.Response.Headers.ContentDisposition = $"attachment; filename=\"{fileName}\"";
-        context.Response.ContentLength = null;
+        string manifestText =
+            "LogKit month download\r\n" +
+            "month=" + month + "\r\n" +
+            "project=" + (string.IsNullOrEmpty(effectiveProject) ? "(all)" : effectiveProject) + "\r\n" +
+            "excludeEditor=" + (skipEditor ? "true" : "false") + "\r\n" +
+            "format=" + normalized + "\r\n" +
+            "generatedUtc=" + DateTime.UtcNow.ToString("O") + "\r\n" +
+            "sessions=" + sessionIds.Count + "\r\n" +
+            "files=" + entries.Count + "\r\n\r\n" +
+            string.Join("\r\n", sessionIds) + "\r\n";
 
-        CancellationToken token = context.RequestAborted;
-        // ZipArchive의 종료(중앙 디렉터리 기록)는 동기 쓰기를 쓰므로 응답 본문 동기 쓰기를 허용한다.
-        if (context.Features.Get<IHttpBodyControlFeature>() is { } bodyControl)
-        {
-            bodyControl.AllowSynchronousIO = true;
-        }
-
-        CompressionLevel level = normalized == "csv" ? CompressionLevel.Optimal : CompressionLevel.NoCompression;
-        using (ZipArchive archive = new(context.Response.Body, ZipArchiveMode.Create, leaveOpen: true))
-        {
-            ZipArchiveEntry manifest = archive.CreateEntry("_manifest.txt", CompressionLevel.Optimal);
-            manifest.LastWriteTime = DateTimeOffset.UtcNow;
-            await using (Stream manifestStream = manifest.Open())
-            {
-                string text =
-                    "LogKit month download\r\n" +
-                    "month=" + month + "\r\n" +
-                    "project=" + (string.IsNullOrEmpty(effectiveProject) ? "(all)" : effectiveProject) + "\r\n" +
-                    "excludeEditor=" + (skipEditor ? "true" : "false") + "\r\n" +
-                    "format=" + normalized + "\r\n" +
-                    "generatedUtc=" + DateTime.UtcNow.ToString("O") + "\r\n" +
-                    "sessions=" + sessionIds.Count + "\r\n" +
-                    "files=" + entries.Count + "\r\n\r\n" +
-                    string.Join("\r\n", sessionIds) + "\r\n";
-                byte[] bytes = _utf8NoBom.GetBytes(text);
-                await manifestStream.WriteAsync(bytes, token);
-            }
-
-            foreach (BulkEntry entry in entries)
-            {
-                FileStream source;
-                try
-                {
-                    source = StorageFile.OpenRead(entry.Path);
-                }
-                catch (FileNotFoundException)
-                {
-                    continue;
-                }
-
-                await using (source)
-                {
-                    ZipArchiveEntry zipEntry = archive.CreateEntry(entry.EntryName, level);
-                    DateTime modifiedUtc = File.GetLastWriteTimeUtc(entry.Path);
-                    if (modifiedUtc.Year >= 1980)
-                    {
-                        zipEntry.LastWriteTime = new DateTimeOffset(modifiedUtc);
-                    }
-
-                    await using Stream target = zipEntry.Open();
-                    await source.CopyToAsync(target, CopyBufferSize, token);
-                }
-            }
-        }
-
-        await context.Response.Body.FlushAsync(token);
+        await WriteZipStreamAsync(context, fileName, normalized, sessionIds.Count, sessionIds.Count, entries, manifestText);
     }
 
     /// <summary>
@@ -197,16 +152,221 @@ public static class BulkDownloadEndpoints
         }
 
         string fileName = DownloadFileName(month, effectiveProject, skipEditor, "csv");
+        await WriteMergedCsvStreamAsync(context, fileName, files.Count, files);
+    }
+
+    /// <summary>
+    /// GET /api/downloads/sessions.zip 처리기.
+    /// ids(쉼표 구분) 또는 id(반복) 쿼리로 지정한 세션들의 CSV 또는 RAW 파트를 ZIP 한 파일로 묶어 내려준다.
+    /// 권한이 없거나 파일이 없는 세션은 제외하며, 남은 파일이 없으면 404를 돌려준다.
+    /// </summary>
+    private static async Task HandleSelectedZipAsync(
+        string? format,
+        string? month,
+        HttpContext context,
+        CsvSessionStore store,
+        SessionSummary summary)
+    {
+        string normalized = string.IsNullOrEmpty(format) ? "csv" : format.Trim().ToLowerInvariant();
+        if (normalized is not ("csv" or "raw"))
+        {
+            await WriteErrorAsync(context, StatusCodes.Status400BadRequest, "format must be csv or raw");
+            return;
+        }
+
+        (List<string>? requestedIds, string? parseError) = ParseSelectedSessionIds(context);
+        if (parseError is not null || requestedIds is null)
+        {
+            await WriteErrorAsync(context, StatusCodes.Status400BadRequest, parseError ?? "ids is required");
+            return;
+        }
+
+        List<BulkEntry> entries = new();
+        List<string> sessionIds = new();
+        foreach (string sessionId in requestedIds)
+        {
+            if (!Program.CanReadSession(context, summary, store, sessionId))
+            {
+                continue;
+            }
+
+            if (normalized == "csv")
+            {
+                string path = store.SessionCsvPath(sessionId);
+                if (File.Exists(path))
+                {
+                    entries.Add(new BulkEntry(sessionId + ".csv", path));
+                    sessionIds.Add(sessionId);
+                }
+            }
+            else
+            {
+                List<string> parts = RawPartPaths(store, sessionId);
+                if (parts.Count > 0)
+                {
+                    sessionIds.Add(sessionId);
+                    foreach (string part in parts)
+                    {
+                        entries.Add(new BulkEntry(Path.GetFileName(part), part));
+                    }
+                }
+            }
+        }
+
+        if (entries.Count == 0)
+        {
+            await WriteErrorAsync(context, StatusCodes.Status404NotFound,
+                "no " + normalized + " logs for selected sessions");
+            return;
+        }
+
+        string fileName = SelectedDownloadFileName(month, sessionIds.Count, normalized + ".zip");
+        string manifestText =
+            "LogKit selected sessions download\r\n" +
+            "mode=selected\r\n" +
+            "format=" + normalized + "\r\n" +
+            "generatedUtc=" + DateTime.UtcNow.ToString("O") + "\r\n" +
+            "requested=" + requestedIds.Count + "\r\n" +
+            "sessions=" + sessionIds.Count + "\r\n" +
+            "files=" + entries.Count + "\r\n\r\n" +
+            string.Join("\r\n", sessionIds) + "\r\n";
+
+        await WriteZipStreamAsync(context, fileName, normalized, sessionIds.Count, requestedIds.Count, entries, manifestText);
+    }
+
+    /// <summary>
+    /// GET /api/downloads/sessions.csv 처리기.
+    /// 지정한 세션들의 CSV를 session_id 열을 붙여 하나의 통합 CSV로 스트리밍한다.
+    /// </summary>
+    private static async Task HandleSelectedCsvAsync(
+        string? month,
+        HttpContext context,
+        CsvSessionStore store,
+        SessionSummary summary)
+    {
+        (List<string>? requestedIds, string? parseError) = ParseSelectedSessionIds(context);
+        if (parseError is not null || requestedIds is null)
+        {
+            await WriteErrorAsync(context, StatusCodes.Status400BadRequest, parseError ?? "ids is required");
+            return;
+        }
+
+        List<(string SessionId, string Path)> files = new();
+        foreach (string sessionId in requestedIds)
+        {
+            if (!Program.CanReadSession(context, summary, store, sessionId))
+            {
+                continue;
+            }
+
+            string path = store.SessionCsvPath(sessionId);
+            if (File.Exists(path))
+            {
+                files.Add((sessionId, path));
+            }
+        }
+
+        if (files.Count == 0)
+        {
+            await WriteErrorAsync(context, StatusCodes.Status404NotFound,
+                "no csv logs for selected sessions");
+            return;
+        }
+
+        string fileName = SelectedDownloadFileName(month, files.Count, "csv");
+        await WriteMergedCsvStreamAsync(context, fileName, requestedIds.Count, files);
+    }
+
+    /// <summary>ZIP 스트림 응답 본문과 진행률 메타 헤더를 기록한다.</summary>
+    private static async Task WriteZipStreamAsync(
+        HttpContext context,
+        string fileName,
+        string normalizedFormat,
+        int sessionCount,
+        int requestedSessionCount,
+        List<BulkEntry> entries,
+        string manifestText)
+    {
+        long sourceBytes = SumFileBytes(entries.Select(e => e.Path));
+        bool compressed = normalizedFormat == "csv";
+
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        context.Response.ContentType = "application/zip";
+        context.Response.Headers.ContentDisposition = $"attachment; filename=\"{fileName}\"";
+        context.Response.ContentLength = null;
+        WriteProgressHeaders(context, sessionCount, requestedSessionCount, entries.Count, sourceBytes, compressed);
+
+        CancellationToken token = context.RequestAborted;
+        // ZipArchive의 종료(중앙 디렉터리 기록)는 동기 쓰기를 쓰므로 응답 본문 동기 쓰기를 허용한다.
+        if (context.Features.Get<IHttpBodyControlFeature>() is { } bodyControl)
+        {
+            bodyControl.AllowSynchronousIO = true;
+        }
+
+        CompressionLevel level = compressed ? CompressionLevel.Optimal : CompressionLevel.NoCompression;
+        using (ZipArchive archive = new(context.Response.Body, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            ZipArchiveEntry manifest = archive.CreateEntry("_manifest.txt", CompressionLevel.Optimal);
+            manifest.LastWriteTime = DateTimeOffset.UtcNow;
+            await using (Stream manifestStream = manifest.Open())
+            {
+                byte[] bytes = _utf8NoBom.GetBytes(manifestText);
+                await manifestStream.WriteAsync(bytes, token);
+            }
+            // 첫 응답 헤더와 매니페스트를 바로 플러시해 브라우저가 즉시 진행 현황을 표시할 수 있게 한다.
+            await context.Response.Body.FlushAsync(token);
+
+            foreach (BulkEntry entry in entries)
+            {
+                FileStream source;
+                try
+                {
+                    source = StorageFile.OpenRead(entry.Path);
+                }
+                catch (FileNotFoundException)
+                {
+                    continue;
+                }
+
+                await using (source)
+                {
+                    ZipArchiveEntry zipEntry = archive.CreateEntry(entry.EntryName, level);
+                    DateTime modifiedUtc = File.GetLastWriteTimeUtc(entry.Path);
+                    if (modifiedUtc.Year >= 1980)
+                    {
+                        zipEntry.LastWriteTime = new DateTimeOffset(modifiedUtc);
+                    }
+
+                    await using Stream target = zipEntry.Open();
+                    await source.CopyToAsync(target, CopyBufferSize, token);
+                }
+            }
+        }
+
+        await context.Response.Body.FlushAsync(token);
+    }
+
+    /// <summary>통합 CSV 스트림 응답 본문과 진행률 메타 헤더를 기록한다.</summary>
+    private static async Task WriteMergedCsvStreamAsync(
+        HttpContext context,
+        string fileName,
+        int requestedSessionCount,
+        List<(string SessionId, string Path)> files)
+    {
+        long sourceBytes = SumFileBytes(files.Select(f => f.Path));
+
         context.Response.StatusCode = StatusCodes.Status200OK;
         context.Response.ContentType = "text/csv; charset=utf-8";
         context.Response.Headers.ContentDisposition = $"attachment; filename=\"{fileName}\"";
         context.Response.ContentLength = null;
+        WriteProgressHeaders(context, files.Count, requestedSessionCount, files.Count, sourceBytes, compressed: false);
 
         CancellationToken token = context.RequestAborted;
         Stream output = context.Response.Body;
         await output.WriteAsync(_utf8Bom.GetPreamble(), token);
         string header = ReadSessionCsvHeader(files[0].Path);
         await output.WriteAsync(_utf8NoBom.GetBytes("session_id," + header + CsvCrlf), token);
+        await output.FlushAsync(token);
 
         foreach ((string sessionId, string path) in files)
         {
@@ -214,6 +374,89 @@ public static class BulkDownloadEndpoints
         }
 
         await output.FlushAsync(token);
+    }
+
+    private static void WriteProgressHeaders(
+        HttpContext context,
+        int sessionCount,
+        int requestedSessionCount,
+        int fileCount,
+        long sourceBytes,
+        bool compressed)
+    {
+        IHeaderDictionary headers = context.Response.Headers;
+        headers["X-LogKit-Sessions"] = sessionCount.ToString(CultureInfo.InvariantCulture);
+        headers["X-LogKit-Requested-Sessions"] = requestedSessionCount.ToString(CultureInfo.InvariantCulture);
+        headers["X-LogKit-Files"] = fileCount.ToString(CultureInfo.InvariantCulture);
+        headers["X-LogKit-Source-Bytes"] = sourceBytes.ToString(CultureInfo.InvariantCulture);
+        headers["X-LogKit-Compressed"] = compressed ? "1" : "0";
+    }
+
+    private static (List<string>? Ids, string? Error) ParseSelectedSessionIds(HttpContext context)
+    {
+        List<string> ordered = new();
+        HashSet<string> seen = new(StringComparer.Ordinal);
+        foreach (string key in new[] { "ids", "id" })
+        {
+            foreach (string? raw in context.Request.Query[key])
+            {
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    continue;
+                }
+
+                foreach (string part in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    if (!CsvSessionStore.IsValidSessionId(part))
+                    {
+                        return (null, "invalid sessionId");
+                    }
+
+                    if (seen.Add(part))
+                    {
+                        ordered.Add(part);
+                        if (ordered.Count > MaxSelectedSessions)
+                        {
+                            return (null, "too many sessions selected");
+                        }
+                    }
+                }
+            }
+        }
+
+        return ordered.Count == 0 ? (null, "ids is required") : (ordered, null);
+    }
+
+    private static long SumFileBytes(IEnumerable<string> paths)
+    {
+        long total = 0;
+        foreach (string path in paths)
+        {
+            try
+            {
+                total += new FileInfo(path).Length;
+            }
+            catch (IOException)
+            {
+                // 스트리밍 도중 파일이 사라져도 총량 추정이 실패하지 않게 무시한다.
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+
+        return total;
+    }
+
+    private static string SelectedDownloadFileName(string? month, int sessionCount, string suffix)
+    {
+        string countPart = sessionCount.ToString(CultureInfo.InvariantCulture) + "sessions";
+        if (!string.IsNullOrWhiteSpace(month) && _monthPattern.IsMatch(month.Trim()))
+        {
+            return "logkit-" + month.Trim() + "-selected-" + countPart + "." + suffix;
+        }
+
+        return "logkit-selected-" + countPart + "-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "." + suffix;
     }
 
     /// <summary>
