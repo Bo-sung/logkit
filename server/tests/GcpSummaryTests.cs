@@ -9,6 +9,16 @@ public sealed class GcpSummaryTests
 {
     private const string Endpoint = "https://logkit-test-xyz.a.run.app/v1/session-summary";
 
+    // The sender starts on the thread pool. Yield the xUnit worker while it runs,
+    // including on single-CPU runners executing the server integration suite.
+    private static async Task AssertFinishedAsync(GcpSummaryClient client, string expected)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        while (client.Snapshot().status == "Sending")
+            await Task.Delay(10, deadline.Token);
+        Assert.Equal(expected, client.Snapshot().status);
+    }
+
     private sealed class Stub(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send)
         : HttpMessageHandler
     {
@@ -114,7 +124,7 @@ public sealed class GcpSummaryTests
         Assert.Equal(1, row.GetProperty("runs_ended").GetInt32());
         Assert.Equal(3, row.GetProperty("attempts").GetInt32());
         Assert.Equal(2, row.GetProperty("hits").GetInt32());
-        Assert.True(SpinWait.SpinUntil(() => client.Snapshot().status == "Accepted", 2000));
+        await AssertFinishedAsync(client, "Accepted");
         Assert.Equal(1, calls);
         client.SetConsent(false);
         Assert.False(client.SetConsent(true));
@@ -128,7 +138,7 @@ public sealed class GcpSummaryTests
     [InlineData(429)]
     [InlineData(503)]
     [InlineData(0)]
-    public void Only202IsSuccessAndFailuresAreTerminal(int code)
+    public async Task Only202IsSuccessAndFailuresAreTerminal(int code)
     {
         int calls = 0;
         var client = new GcpSummaryClient(Endpoint, 1, 10000, null, () => new Stub((_, _) =>
@@ -140,7 +150,7 @@ public sealed class GcpSummaryTests
         client.SetConsent(true);
         Assert.True(client.Add(1, 0, 0, 0));
         Assert.True(client.Submit());
-        Assert.True(SpinWait.SpinUntil(() => client.Snapshot().status == "Failed", 2000));
+        await AssertFinishedAsync(client, "Failed");
         Assert.Equal(code, client.Snapshot().code);
         Assert.False(client.Submit());
         Assert.Equal(1, calls);
