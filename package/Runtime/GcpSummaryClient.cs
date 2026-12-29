@@ -23,6 +23,8 @@ namespace LogKit
         private bool? _consent;
         private bool? _sampled;
         private bool _submitted;
+        private GcpSessionDetails _details;
+        private bool _detailed;
         private CancellationTokenSource _inFlight;
         private string _status = "ConsentRequired";
         private int _code;
@@ -63,11 +65,28 @@ namespace LogKit
         internal bool? Consent { get { lock (_gate) return _consent; } }
         private bool CanRecord => _consent == true && _sampled == true && !_submitted;
 
-        internal bool SetConsent(bool? granted)
+        internal GcpSessionDetails BeginDetails(bool granted, bool development)
+        {
+            if (!granted) { SetConsent(false); return null; }
+            lock (_gate)
+            {
+                if (!SetConsent(true, true)) return null;
+                return _details ??= new GcpSessionDetails(_gate, development);
+            }
+        }
+
+        internal bool SetConsent(bool? granted, bool detailed = false)
         {
             CancellationTokenSource stop;
             lock (_gate)
             {
+                if (granted != true || _detailed != detailed)
+                {
+                    _details?.Discard();
+                    _details = null;
+                    _seconds = _runs = _attempts = _hits = 0;
+                    _detailed = granted == true && detailed;
+                }
                 _consent = granted;
                 if (granted == true)
                 {
@@ -76,7 +95,6 @@ namespace LogKit
                     _status = _bps == 0 ? "SamplingOff" : CanRecord ? "Recording" : "SampledOut";
                     return CanRecord;
                 }
-                _seconds = _runs = _attempts = _hits = 0;
                 stop = _inFlight;
                 _inFlight = null;
                 _status = granted.HasValue ? "ConsentDenied" : "ConsentRequired";
@@ -106,29 +124,37 @@ namespace LogKit
         {
             lock (_gate)
             {
-                if (!CanRecord || _seconds == 0) return false;
+                if (!CanRecord || (_seconds == 0 && _details?.HasPurchases != true)) return false;
                 _submitted = true;
                 _status = "Sending";
                 var request = new CancellationTokenSource();
                 _inFlight = request;
                 // A fresh v4 ID for this summary only. Numeric fields use JSON's invariant syntax.
                 string json = string.Format(CultureInfo.InvariantCulture,
-                    "{{\"schema_version\":1,\"report_id\":\"{0:D}\",\"build_no\":{1},\"active_seconds\":{2}," +
+                    "{{\"schema_version\":{6},\"report_id\":\"{0:D}\",\"build_no\":{1},\"active_seconds\":{2}," +
                     "\"runs_ended\":{3},\"attempts\":{4},\"hits\":{5}}}",
-                    Guid.NewGuid(), _build, _seconds, _runs, _attempts, _hits);
+                    Guid.NewGuid(), _build, _seconds, _runs, _attempts, _hits, _details == null ? 1 : 2);
+                string endpoint = EffectiveEndpoint;
+                if (_details != null)
+                {
+                    json = _details.Finish(json, _seconds);
+                    _details = null;
+                }
                 _seconds = _runs = _attempts = _hits = 0;
-                _ = Task.Run(() => SendAsync(request, json));
+                _ = Task.Run(() => SendAsync(request, json, endpoint));
                 return true;
             }
         }
 
-        private async Task SendAsync(CancellationTokenSource request, string json)
+        private string EffectiveEndpoint => _detailed ? _endpoint.Replace("/v1/session-summary", "/v2/session-summary") : _endpoint;
+
+        private async Task SendAsync(CancellationTokenSource request, string json, string endpoint)
         {
             int code = 0;
             try
             {
                 using (var client = new HttpClient(_newHandler()) { Timeout = TimeSpan.FromSeconds(3) })
-                using (var post = new HttpRequestMessage(HttpMethod.Post, _endpoint))
+                using (var post = new HttpRequestMessage(HttpMethod.Post, endpoint))
                 {
                     post.Content = new StringContent(json, Encoding.UTF8, "application/json");
                     lock (_gate)
@@ -157,7 +183,7 @@ namespace LogKit
         internal (string url, bool enabled, int code, string status) Snapshot()
         {
             lock (_gate)
-                return (_endpoint, CanRecord || _inFlight != null, _code, _status);
+                return (EffectiveEndpoint, CanRecord || _inFlight != null, _code, _status);
         }
     }
 }

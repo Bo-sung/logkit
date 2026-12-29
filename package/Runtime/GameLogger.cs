@@ -607,6 +607,19 @@ namespace LogKit
             return false;
         }
 
+        /// <summary>
+        /// 이동 경로·스킬 구매 시각·경제·성장·종료 정보에 별도로 동의한 실행에서만 v2 기록기를 반환한다.
+        /// 이전 요약 동의를 재사용하지 않는다. 거절·철회 또는 표본 제외 시 null을 반환한다.
+        /// </summary>
+        public static GcpSessionDetails SetGcpDetailedConsent(bool granted)
+        {
+#if !UNITY_EDITOR
+            if (granted && !_quitting) EnsureInstance();
+            if (_gcp != null && (!granted || !_quitting)) return _gcp.BeginDetails(granted, Debug.isDebugBuild);
+#endif
+            return null;
+        }
+
         /// <summary>동의 이후 새로 발생한 활동량만 더한다. 누적치나 메뉴·일시정지 시간은 전달하지 않는다.</summary>
         public static bool AddGcpActivity(int activeSeconds, int runsEnded = 0, int attempts = 0, int hits = 0) =>
             !_quitting && _gcp?.Add(activeSeconds, runsEnded, attempts, hits) == true;

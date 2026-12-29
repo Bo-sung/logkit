@@ -34,10 +34,10 @@ Count/Measure로 모은 플레이 지표(성공 횟수 등)는 배치와 함께 
 Package Manager → `Add package from git URL`:
 
 ```
-https://github.com/Bo-sung/logkit.git?path=package#v0.11.0
+https://github.com/Bo-sung/logkit.git?path=package#v0.12.0
 ```
 
-- `#v0.11.0` 태그로 버전 고정을 권장한다. 최신이면 태그 부분을 생략한다.
+- `#v0.12.0` 태그로 버전 고정을 권장한다. 최신이면 태그 부분을 생략한다.
 - 오프라인 프로젝트는 `package/` 폴더를 대상 프로젝트의 `Packages/` 아래에 통째로 복사해도 된다(embedded package).
 
 ### 사용법
@@ -89,7 +89,7 @@ GameLogger.OpenLocalLogFolder();
 | **Release: `logkit`** | O (`Logs/`) | O (Opt-in 동의 후) | 개발 빌드와 동일한 LogKit 서버 파이프라인 | `LOGKIT_RELEASE_BACKEND=logkit`, `LOGKIT_SERVER_URL`, `LOGKIT_UPLOAD_KEY` |
 | **Release: `gcp`** | X | 전용 동의와 표본 추출 후 최대 1건 | [세션 요약 API와 CI 설정](package/README.md#gcp-세션-요약) | `LOGKIT_RELEASE_BACKEND=gcp`, `LOGKIT_GCP_INGEST_URL`, `LOGKIT_GCP_BUILD_NO`, `LOGKIT_GCP_SAMPLE_BPS` |
 
-GCP는 개발과 릴리스 빌드에서 각각 선택한다. 에디터 플레이 모드는 기존 설정을 따른다. 게임이 별도 동의를 확인해 `SetGcpConsent`를 호출하고 활동 수치를 전달해야 동작한다. 기존 로그와 키를 사용하지 않는다. IAM 전용 Cloud Run에 대한 직접 호출은 인증 없이 거절된다.
+GCP는 개발과 릴리스 빌드에서 각각 선택한다. 에디터 플레이 모드는 기존 설정을 따른다. 기존 7개 항목은 `SetGcpConsent`로 유지한다. 0.12.0부터 게임 내 이동 경로, 스킬 구매 시각, 분당 재화, 성장과 종료 정보를 수집하려면 [확장 통계 전용 동의](package/README.md#확장-통계-v2)를 받아야 한다. 기존 로그와 키를 사용하지 않는다. IAM 전용 Cloud Run에 대한 직접 호출은 인증 없이 거절된다.
 
 #### `local` 모드와 사용자 텔레메트리 동의 설정의 우선순위
 1. **외부 전송 백엔드(`posthog` / `logkit`)**: `GameLogger.SetTelemetryEnabled(bool)` · `RequireConsentInRelease`(기본 `true`)에 따라 사용자 동의 전에는 비활성(`Disabled`, 외부 통신 0바이트) 상태를 유지한다.

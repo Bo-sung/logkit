@@ -7,7 +7,7 @@
 Package Manager → `Add package from git URL`:
 
 ```
-https://github.com/Bo-sung/logkit.git?path=package#v0.11.0
+https://github.com/Bo-sung/logkit.git?path=package#v0.12.0
 ```
 
 ## 사용법
@@ -148,6 +148,35 @@ bool started = GameLogger.SubmitGcpSummary();
 
 - 철회·계정 변경 시 즉시 `GameLogger.SetGcpConsent(false)`를 호출하고 게임 측 누적값도 지운다. 진행 중 요청의 취소를 시도한다. 이미 접수된 자료는 별도로 처리한다.
 - 정수 증가량을 입력한다. 활동 시간은 메뉴와 일시정지 시간을 제외한다. 명중은 같은 구간의 시도 수 이하여야 한다. 제출 전에 동의가 바뀌면 이전 누적량을 버린다. 실행당 표본은 한 번만 추출한다.
-- 전송 본문은 `schema_version`, 제출 시 생성한 `report_id`, `build_no`, `active_seconds`, `runs_ended`, `attempts`, `hits` 7개 필드다. 일반 로그, 예외, `Track`, `Count`, `Measure`, 과거 파일은 전송하지 않는다.
+- 위 API의 v1 본문은 `schema_version`, 제출 시 생성한 `report_id`, `build_no`, `active_seconds`, `runs_ended`, `attempts`, `hits` 7개 필드다. 일반 로그, 예외, `Track`, `Count`, `Measure`, 과거 파일은 전송하지 않는다.
 - 누적 활동 시간이 0이면 제출하지 않는다. `SubmitGcpSummary()`의 반환값은 전송 시작 여부다. `GetStatusSnapshot().lastUploadStatus`가 `Accepted`이면 HTTP 202를 받은 상태다. 수집기의 저장 결과는 별도로 확인한다.
 - 네트워크를 기다리며 종료를 막지 않는다. 종료 직전 자동 제출은 유실될 수 있어 종료 준비 단계에서 미리 제출한다. 실패·거절·강제 종료 시 디스크 저장, 다음 실행 재전송, 다른 서비스로의 우회는 없다.
+
+### 확장 통계 v2
+
+0.12.0부터 지원한다. 수집기가 먼저 `POST /v2/session-summary`와 해당 게임의 스킬 코드 목록을 지원해야 한다. CI의 입력 주소는 계속 `/v1/session-summary`로 끝난다. 별도 고지와 동의를 받은 게임에서만 아래 API를 사용한다. 기존 요약 동의를 확대 해석하지 않는다.
+
+```csharp
+// 사용자와 고지 버전을 확인한 뒤 메인 스레드에서 한 번 호출한다.
+GcpSessionDetails details = GameLogger.SetGcpDetailedConsent(acceptedDetails);
+if (details != null)
+{
+    // 실제 게임에서는 각 이벤트가 일어날 때 기록한다.
+    details.Growth(0, 1, 1, 1, 200, initial: true);
+    details.Wallet(0, 0, 200, 200);
+    GameLogger.AddGcpActivity(10, attempts: 3, hits: 2);
+    details.RoutePoint(10, 1, 1, 25, -7);
+    details.Purchase(10000, 12000, 1, 1, "skill_a", 1, 150, 50, automatic: false);
+    details.RunEnded(10000, 1, 1, 25, -7, 1, 200, 4000, GcpRunEndReason.AbandonedToTitle);
+    GameLogger.AddGcpActivity(0, runsEnded: 1);
+    details.MarkMenuExit();
+    GameLogger.SubmitGcpSummary();
+}
+```
+
+- 거절·표본 제외 시 기록기는 `null`이다. 철회·계정 전환 시 `GameLogger.SetGcpConsent(false)`로 이전 기록기를 닫고 구독과 게임 측 시계도 초기화한다. 동의 범위를 바꾸면 이전 수치가 지워진다.
+- 경로는 실제 조작 누적 시간의 10초 경계마다 게임 내 X/Z를 정수 미터로 기록한다. 런 번호와 맵 코드는 숫자로 지정한다. 메뉴에는 0을 사용할 수 있다.
+- 구매는 성공 시점의 UTC 기기 시각과 게임이 넘긴 활동 시간·동의 후 경과 시간(각각 밀리초), 코드·등급·실제 비용·잔액·자동 구매 여부를 담는다. 코드는 수집기에서 허용한 값만 사용한다. 메뉴에서 구매하면 활동 시간이 0초여도 제출할 수 있다.
+- 재화 변동은 양수로 입력한다. 획득 출처는 건물 0, 보행자 1, 차량 2, 기타 3, 적 4다. 스킬 지출 5는 `Purchase`가 이미 반영한다. 나머지 지출은 6이다. 활동 시간 기준 1분 합계와 마지막 잔액을 소수 둘째 자리까지 보낸다.
+- 성장과 종료 시각은 활동 밀리초, 키는 데시미터, 진행도는 0~10000(미상은 -1)이다. 빌드 종류와 메뉴 종료 여부를 포함하며 제출은 실행당 최대 한 번이다.
+- 한 본문은 256 KiB 이내다. 경로 2160점, 구매 512건, 재화 360분, 성장 256건, 종료 128건까지 보관한다. 상한이나 잘못된 입력으로 빠진 항목은 각각 `truncated`의 비트 1·2·4·8·16으로 구분한다.

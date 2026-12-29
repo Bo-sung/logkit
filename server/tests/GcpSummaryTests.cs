@@ -157,6 +157,134 @@ public sealed class GcpSummaryTests
     }
 
     [Fact]
+    public async Task DetailedConsentIsSeparateAndWithdrawalClearsEveryBucket()
+    {
+        var received = new TaskCompletionSource<(Uri, string)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var client = new GcpSummaryClient(Endpoint, 1, 10000, null, () => new Stub(async (req, token) =>
+        {
+            received.TrySetResult((req.RequestUri!, await req.Content!.ReadAsStringAsync(token)));
+            return new HttpResponseMessage(HttpStatusCode.Accepted);
+        }));
+        Assert.Null(client.BeginDetails(false, true));
+        Assert.True(client.SetConsent(true));
+        Assert.True(client.Add(900, 4, 10, 9));
+        var old = client.BeginDetails(true, true);
+        Assert.False(client.Submit());
+        Assert.True(client.Add(10, 0, 1, 1));
+        Assert.True(old.RoutePoint(10, 1, 1, 1234, 999));
+        Assert.True(old.Purchase(10000, 11000, 1, 1, "old_rank", 1, 150, 20, false));
+        Assert.Null(client.BeginDetails(false, true));
+        Assert.False(old.Wallet(11, 0, 20, 20));
+        Assert.False(client.Submit());
+        var d = client.BeginDetails(true, true);
+        Assert.NotSame(d, old);
+        Assert.True(d.Growth(0, 1, 1, 1, 200, true));
+        Assert.True(d.Wallet(0, 0, 200.5, 200.5));
+        Assert.True(d.Purchase(7000, 17000, 1, 1, "skill_a", 1, 100, 100.5, false));
+        Assert.True(d.Purchase(7000, 22000, 1, 1, "skill_b", 2, 20, 80.5, true));
+        for (int t = 10; t <= 60; t += 10) Assert.True(d.RoutePoint(t, 1, 1, t, -t));
+        Assert.True(d.Wallet(60, 1, 2.75, 83.25));
+        Assert.True(d.Wallet(60, 6, 1, 82.25));
+        Assert.True(d.RunEnded(60000, 1, 1, 60, -60, 2, 300, 5000, GcpRunEndReason.Cleared));
+        d.MarkMenuExit();
+        Assert.True(client.Add(61, 1, 15, 4));
+        Assert.True(client.Submit());
+        Assert.False(client.Submit());
+        Assert.False(d.RoutePoint(70, 1, 1, 1, 3));
+        var (url, json) = await received.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal("/v2/session-summary", url.AbsolutePath);
+        Assert.DoesNotContain("old_rank", json);
+        using var doc = JsonDocument.Parse(json);
+        var row = doc.RootElement;
+        Assert.Equal(2, row.GetProperty("schema_version").GetInt32());
+        Assert.Equal(61, row.GetProperty("active_seconds").GetInt32());
+        Assert.Equal(6, row.GetProperty("route").GetArrayLength());
+        Assert.Equal("development", row.GetProperty("build_type").GetString());
+        Assert.Equal("menu", row.GetProperty("exit_reason").GetString());
+        Assert.Equal(0, row.GetProperty("truncated").GetInt32());
+        Assert.Equal(2, row.GetProperty("skills").GetArrayLength());
+        Assert.Equal(22000, row.GetProperty("skills")[1][1].GetInt32());
+        Assert.Equal(7000, row.GetProperty("skills")[1][2].GetInt32());
+        Assert.Equal(12000, row.GetProperty("gold_minutes")[0][6].GetInt32());
+        Assert.Equal(275, row.GetProperty("gold_minutes")[1][2].GetInt32());
+        Assert.Equal(100, row.GetProperty("gold_minutes")[1][7].GetInt32());
+        Assert.Equal(8225, row.GetProperty("gold_minutes")[1][8].GetInt32());
+        await AssertFinishedAsync(client, "Accepted");
+    }
+
+    [Fact]
+    public async Task MenuOnlyPurchaseKeepsTimeAndDoesNotDebitRejectedRows()
+    {
+        var body = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var client = new GcpSummaryClient(Endpoint, 1, 10000, null, () => new Stub(async (req, token) =>
+        {
+            body.TrySetResult(await req.Content!.ReadAsStringAsync(token));
+            return new HttpResponseMessage(HttpStatusCode.Accepted);
+        }));
+        var d = client.BeginDetails(true, false);
+        Assert.False(d.Purchase(0, 750, 0, 0, "invalid input", 1, 600, 10, false));
+        Assert.False(client.Submit());
+        long from = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        Assert.True(d.Purchase(0, 2500, 0, 0, "skill_a", 1, 100, 9.75, false));
+        long to = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        Assert.True(client.Submit());
+        using var doc = JsonDocument.Parse(await body.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        var row = doc.RootElement;
+        Assert.Equal(0, row.GetProperty("active_seconds").GetInt32());
+        Assert.Equal(2, row.GetProperty("truncated").GetInt32());
+        Assert.InRange(row.GetProperty("skills")[0][0].GetInt64(), from, to);
+        Assert.Equal(2500, row.GetProperty("skills")[0][1].GetInt32());
+        Assert.Equal(10000, row.GetProperty("gold_minutes")[0][6].GetInt32());
+        Assert.Equal(975, row.GetProperty("gold_minutes")[0][8].GetInt32());
+    }
+
+    [Fact]
+    public void ZeroSampleAndConsentDowngradeNeverRetainDetails()
+    {
+        var off = new GcpSummaryClient(Endpoint, 1, 0);
+        Assert.Null(off.BeginDetails(true, true));
+        var client = new GcpSummaryClient(Endpoint, 1, 10000);
+        var d = client.BeginDetails(true, false);
+        Assert.True(client.Add(120, 1, 1, 0));
+        Assert.False(d.RoutePoint(9, 1, 1, 0, 0));
+        Assert.False(d.Purchase(12, 23, 1, 1, "untrusted\"field", 1, 1, 1, false));
+        Assert.True(client.SetConsent(true));
+        Assert.False(client.Submit());
+        Assert.False(d.Growth(1000, 1, 1, 1, 100, false));
+        Assert.Equal(Endpoint, client.Snapshot().url);
+    }
+
+    [Fact]
+    public async Task AllBoundedBucketsFitAQuarterMiBAndReportTruncation()
+    {
+        var body = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var client = new GcpSummaryClient(Endpoint, 999999999, 10000, null, () => new Stub(async (req, token) =>
+        {
+            body.TrySetResult(await req.Content!.ReadAsStringAsync(token));
+            return new HttpResponseMessage(HttpStatusCode.Accepted);
+        }));
+        var d = client.BeginDetails(true, false);
+        for (int minute = 0; minute < 360; minute++)
+            for (int i = 0; i < 7; i++)
+                Assert.True(d.Wallet(minute * 60, i, 10_000_000_000_000, 10_000_000_000_000));
+        for (int i = 1; i <= 2161; i++) d.RoutePoint(i * 10, 65535, 255, -1000000, -1000000);
+        for (int i = 0; i < 513; i++)
+            d.Purchase(int.MaxValue, int.MaxValue, 65535, 255, new string('a', 48), 9999, 10_000_000_000_000, 10_000_000_000_000, false);
+        for (int i = 0; i < 257; i++) d.Growth(int.MaxValue, 65535, 255, 9999, 10000000, false);
+        for (int i = 0; i < 129; i++)
+            d.RunEnded(int.MaxValue, 65535, 255, -1000000, -1000000, 9999, 10000000, 10000, GcpRunEndReason.Completed);
+        Assert.True(client.Add(int.MaxValue, 129, 100, 3));
+        Assert.True(client.Submit());
+        string json = await body.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(json), 1, 262144);
+        using var doc = JsonDocument.Parse(json);
+        Assert.Equal(31, doc.RootElement.GetProperty("truncated").GetInt32());
+        Assert.Equal(360, doc.RootElement.GetProperty("gold_minutes").GetArrayLength());
+        Assert.Equal(512, doc.RootElement.GetProperty("skills").GetArrayLength());
+        Assert.Equal("release", doc.RootElement.GetProperty("build_type").GetString());
+    }
+
+    [Fact]
     public async Task WithdrawalCancelsInFlightAndIgnoresLateResponse()
     {
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
