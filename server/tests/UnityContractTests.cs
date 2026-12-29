@@ -524,6 +524,13 @@ public sealed class UnityContractTests
             ["LOGKIT_OPTIONAL"] = string.Empty,
             ["LOGKIT_ALLOW_LOCALHOST"] = string.Empty,
             ["LOGKIT_FAIL_BUILD_PROBE"] = string.Empty,
+            ["LOGKIT_GCP_INGEST_URL"] = string.Empty,
+            ["LOGKIT_GCP_BUILD_NO"] = string.Empty,
+            ["LOGKIT_GCP_SAMPLE_BPS"] = string.Empty,
+            ["LOGKIT_RELEASE_BACKEND"] = string.Empty,
+            ["LOGKIT_DEVELOPMENT_UPLOAD"] = string.Empty,
+            ["LOGKIT_POSTHOG_API_KEY"] = string.Empty,
+            ["LOGKIT_POSTHOG_HOST"] = string.Empty,
         };
     }
 

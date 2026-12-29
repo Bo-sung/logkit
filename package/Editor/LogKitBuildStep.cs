@@ -26,6 +26,19 @@ namespace LogKit.EditorTools
         public const string PostHogHostVariable = "LOGKIT_POSTHOG_HOST";
         public const string DevelopmentUploadVariable = "LOGKIT_DEVELOPMENT_UPLOAD";
         public const string ReleaseBackendVariable = "LOGKIT_RELEASE_BACKEND";
+        public const string GcpIngestUrlVariable = "LOGKIT_GCP_INGEST_URL";
+        public const string GcpBuildNoVariable = "LOGKIT_GCP_BUILD_NO";
+        public const string GcpSampleBpsVariable = "LOGKIT_GCP_SAMPLE_BPS";
+
+        // Keep the field order stable. Unity CI verifies this complete TextAsset in the Player.
+        [Serializable]
+        private sealed class GcpAsset
+        {
+            public string releaseBackend = "gcp";
+            public string gcpIngestUrl;
+            public int gcpBuildNo;
+            public int gcpSampleBps;
+        }
         public const string LocalRetentionDaysVariable = "LOGKIT_LOCAL_RETENTION_DAYS";
         public const string LocalMaxSizeMbVariable = "LOGKIT_LOCAL_MAX_SIZE_MB";
 
@@ -38,6 +51,8 @@ namespace LogKit.EditorTools
 
         static LogKitBuildStep()
         {
+            // Import workers share Assets/ with the build owner. They must not delete its config.
+            if (AssetDatabase.IsAssetImportWorkerProcess()) return;
             _pendingCleanup = ReadPendingCleanupState();
 
             EditorApplication.update -= OnEditorUpdate;
@@ -70,6 +85,11 @@ namespace LogKit.EditorTools
             }
             bool allowLocalhost = Environment.GetEnvironmentVariable(AllowLocalhostVariable) == "1";
             string releaseBackend = (Environment.GetEnvironmentVariable(ReleaseBackendVariable) ?? string.Empty).Trim().ToLowerInvariant();
+            if (!isDevelopment && releaseBackend == "gcp")
+            {
+                WriteGcpConfig();
+                return;
+            }
             string posthogKey = (Environment.GetEnvironmentVariable(PostHogApiKeyVariable) ?? string.Empty).Trim();
             string posthogHost = (Environment.GetEnvironmentVariable(PostHogHostVariable) ?? string.Empty).Trim();
             string url = (Environment.GetEnvironmentVariable(ServerUrlVariable) ?? string.Empty).Trim();
@@ -113,7 +133,7 @@ namespace LogKit.EditorTools
             {
                 throw new BuildFailedException(
                     "[LogKit] " + ReleaseBackendVariable + " 값이 올바르지 않습니다('" + releaseBackend
-                    + "'). local, disabled, posthog, logkit 중 하나를 사용하세요.");
+                    + "'). local, disabled, posthog, logkit 또는 CI 전용 gcp를 사용하세요.");
             }
 
             if (!isDevelopment && (releaseBackend == "disabled" || releaseBackend == "none"))
@@ -244,7 +264,24 @@ namespace LogKit.EditorTools
             Debug.Log("[LogKit] 빌드 설정을 넣었습니다: 서버 " + uri.Host + ":" + uri.Port + ", 업로드 키 " + key.Length + "자");
         }
 
-        private static void WriteBuildConfigAsset(LogKit.LogKitBuildConfig buildConfig)
+        private static void WriteGcpConfig()
+        {
+            // Never read developer settings or optional-build switches for this backend.
+            string url = (Environment.GetEnvironmentVariable(GcpIngestUrlVariable) ?? "").Trim();
+            string number = (Environment.GetEnvironmentVariable(GcpBuildNoVariable) ?? "").Trim();
+            string rate = (Environment.GetEnvironmentVariable(GcpSampleBpsVariable) ?? "").Trim();
+            if (!GcpSummaryClient.IsValidEndpoint(url))
+                throw new BuildFailedException("[LogKit] LOGKIT_GCP_INGEST_URL requires https://<service>.run.app/v1/session-summary");
+            if (!GcpSummaryClient.TryParseBuildNumber(number, out int build))
+                throw new BuildFailedException("[LogKit] LOGKIT_GCP_BUILD_NO must be an integer in 1..999999999.");
+            if (!GcpSummaryClient.TryParseSampleRate(rate, out int bps))
+                throw new BuildFailedException("[LogKit] LOGKIT_GCP_SAMPLE_BPS must be an integer in 0..10000.");
+            SetPendingCleanup(true);
+            WriteBuildConfigAsset(new GcpAsset { gcpIngestUrl = url, gcpBuildNo = build, gcpSampleBps = bps });
+            Debug.Log("[LogKit] GCP summary only, build=" + build + ", sample_bps=" + bps + ". No player credentials.");
+        }
+
+        private static void WriteBuildConfigAsset(object buildConfig)
         {
             string directory = Path.Combine(Application.dataPath, ResourcesFolderName);
             string filePath = Path.Combine(directory, FileName);

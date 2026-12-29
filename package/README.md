@@ -7,7 +7,7 @@
 Package Manager → `Add package from git URL`:
 
 ```
-https://github.com/Bo-sung/logkit.git?path=package#v0.9.0
+https://github.com/Bo-sung/logkit.git?path=package#v0.10.0
 ```
 
 ## 사용법
@@ -103,7 +103,10 @@ GameLogger.OpenLocalLogFolder();
 
 | 환경변수 | 값 | 비고 |
 | --- | --- | --- |
-| `LOGKIT_RELEASE_BACKEND` | `local` \| `disabled` \| `posthog` \| `logkit` | 릴리스 빌드 전용. `local` 단독 설정 시 서버 주소·키 없이 외부 통신 0건 로컬 전용 진단 빌드를 생성(0.9.0+) |
+| `LOGKIT_RELEASE_BACKEND` | `local` \| `disabled` \| `posthog` \| `logkit` \| `gcp` | 릴리스 전용. `local`은 로컬 진단, `gcp`는 동의 후 세션 요약만 전송(0.10.0+) |
+| `LOGKIT_GCP_INGEST_URL` | `https://<service>.run.app/v1/session-summary` | `gcp` 필수. Cloud Run 서비스의 HTTPS 주소와 고정 경로. 명시적 포트, 쿼리, 인증 정보, 리디렉션 금지 |
+| `LOGKIT_GCP_BUILD_NO` | 1~999999999 | `gcp` 필수. 수집기에 등록한 정책별 빌드 번호. 앞자리 0과 부호 금지 |
+| `LOGKIT_GCP_SAMPLE_BPS` | 0~10000 | 미설정과 0은 전송 중지. 100은 1%, 10000은 100%. 0보다 크면 서버의 해당 빌드 정책과 일치시킨다 |
 | `LOGKIT_LOCAL_RETENTION_DAYS` | 양의 정수 (기본 `7`) | 선택. `local` 모드 로그 최대 보관 일수 |
 | `LOGKIT_LOCAL_MAX_SIZE_MB` | 양의 정수 (기본 `100`) | 선택. `local` 모드 로그 최대 누적 용량(MB) |
 | `LOGKIT_SERVER_URL` | `http://<로그 서버 IP>:5000/api/logs` | 개발 빌드·릴리스 `logkit` 모드 필수. localhost 금지 |
@@ -112,7 +115,31 @@ GameLogger.OpenLocalLogFolder();
 
 - 릴리스 `local` 모드는 `Application.persistentDataPath/Logs/Local/`에 `localOnly: true` 헤더와 함께 JSONL·`metrics.json`·`summary.json`을 저장하며, 실행 환경·구간 성능 집계와 민감정보 마스킹을 자동 수행한다. 추후 `logkit` 모드로 업데이트해도 로컬 전용 로그는 자동 업로드되지 않으며, 사용자 외부 텔레메트리 동의 상태(`SetTelemetryEnabled`)와 무관하게 로컬 진단 기록이 유지된다.
 - 개발 플레이어에서 로컬 로그만 남기려면 빌드 시 `LOGKIT_DEVELOPMENT_UPLOAD=disabled`를 지정합니다(0.8.2+). 서버 주소·키를 넣지 않으며 Inspector나 `Configure` 값이 있어도 업로드하지 않습니다. 에디터 플레이 모드와 릴리스 설정에는 영향이 없습니다.
-- 두 값이 없으면 빌드가 실패합니다. 로컬에서 빌드할 때만 `LOGKIT_OPTIONAL=1`로 건너뛸 수 있습니다.
+- GCP 주소나 빌드 번호가 누락되거나 잘못된 값이 있으면 `LOGKIT_OPTIONAL=1`에서도 빌드가 실패합니다.
 - localhost 주소는 `LOGKIT_ALLOW_LOCALHOST=1`일 때만 허용합니다.
 - 빌드 중에 `Assets/Resources/LogKitBuildConfig.json`이 만들어지고, 빌드가 끝나면 지워집니다.
-- 게임 실행 때 Inspector나 `Configure`에 값이 있으면 그 값을 쓰고, 없을 때만 빌드 설정을 씁니다.
+- GCP 릴리스에서는 빌드 설정이 고정됩니다. Inspector와 `Configure`로 다른 수집기를 켤 수 없습니다.
+
+## GCP 세션 요약
+
+Unity CI의 **프로젝트 관리 → + GCP 요약 변수**에서 공개 설정을 추가한 뒤 **새 빌드 → 릴리스 → GCP 세션 요약**을 선택한다. 프로젝트별 기본값은 따로 바꾸지 않아도 된다. Google 키, 서비스 계정 JSON, IAM 토큰, 사내 업로드 키, PostHog 토큰을 플레이어에 넣지 않는다. IAM 전용 수집기는 일반 플레이어에서 직접 호출하면 403을 반환한다. 시험 인증은 게임 외부의 승인된 중계에서 처리한다. 운영 전에는 게임 요청을 받는 수집 주소, 수집 동의와 비용 제한을 별도로 검증한다.
+
+아래는 게임에서 각 시점에 호출하는 예다. `SetGcpConsent`는 Unity 메인 스레드에서 호출한다. 이전 LogKit·PostHog 선택과 `SetTelemetryEnabled(true)`는 GCP 동의로 처리되지 않는다. 동의를 저장한다면 게임이 계정과 고지 버전을 확인한 뒤 실행마다 전달한다.
+
+```csharp
+// 현재 사용자의 동의가 확인된 시점
+bool sampled = GameLogger.SetGcpConsent(consented);
+
+// 실제 플레이 구간마다 새로 발생한 수치만 더한다. 예시는 한 구간이다.
+if (sampled)
+    GameLogger.AddGcpActivity(activeSeconds: 20, runsEnded: 1, attempts: 10, hits: 7);
+
+// 정상 종료를 준비할 때 한 번 호출한다.
+bool started = GameLogger.SubmitGcpSummary();
+```
+
+- 철회·계정 변경 시 즉시 `GameLogger.SetGcpConsent(false)`를 호출하고 게임 측 누적값도 지운다. 진행 중 요청의 취소를 시도한다. 이미 접수된 자료는 별도로 처리한다.
+- 정수 증가량을 입력한다. 활동 시간은 메뉴와 일시정지 시간을 제외한다. 명중은 같은 구간의 시도 수 이하여야 한다. 제출 전에 동의가 바뀌면 이전 누적량을 버린다. 실행당 표본은 한 번만 추출한다.
+- 전송 본문은 `schema_version`, 제출 시 생성한 `report_id`, `build_no`, `active_seconds`, `runs_ended`, `attempts`, `hits` 7개 필드다. 일반 로그, 예외, `Track`, `Count`, `Measure`, 과거 파일은 전송하지 않는다.
+- 누적 활동 시간이 0이면 제출하지 않는다. `SubmitGcpSummary()`의 반환값은 전송 시작 여부다. `GetStatusSnapshot().lastUploadStatus`가 `Accepted`이면 HTTP 202를 받은 상태다. 수집기의 저장 결과는 별도로 확인한다.
+- 네트워크를 기다리며 종료를 막지 않는다. 종료 직전 자동 제출은 유실될 수 있어 종료 준비 단계에서 미리 제출한다. 실패·거절·강제 종료 시 디스크 저장, 다음 실행 재전송, 다른 서비스로의 우회는 없다.

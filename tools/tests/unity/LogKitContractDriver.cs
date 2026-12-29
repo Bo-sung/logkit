@@ -983,6 +983,46 @@ public static class LogKitContractDriver
                 localStripOk != null ? Describe(localStripOk) : "retention=" + configType.GetField("localRetentionDays")?.GetValue(lsLoaded));
             InvokeHook(postprocess, step, buildReport);
 
+            // GCP uses a distinct, keyless TextAsset, even with credentials for both other backends present.
+            string ingestVar = ConstString(stepType, "GcpIngestUrlVariable");
+            string buildVar = ConstString(stepType, "GcpBuildNoVariable");
+            string sampleVar = ConstString(stepType, "GcpSampleBpsVariable");
+            const string summaryUrl = "https://logkit-test-xyz.a.run.app/v1/session-summary";
+            try
+            {
+                Environment.SetEnvironmentVariable(relBackendVar, "gcp");
+                Environment.SetEnvironmentVariable(ingestVar, summaryUrl);
+                Environment.SetEnvironmentVariable(buildVar, "990001");
+                Environment.SetEnvironmentVariable(sampleVar, "10000");
+                Exception gcpError = InvokeHook(preprocess, step, buildReport);
+                string expected = "{\"releaseBackend\":\"gcp\",\"gcpIngestUrl\":\"" + summaryUrl +
+                    "\",\"gcpBuildNo\":990001,\"gcpSampleBps\":10000}";
+                Record("buildStep.gcpOnlyPublicConfig", gcpError == null && File.Exists(configPath) &&
+                    File.ReadAllText(configPath) == expected, gcpError == null ? "unexpected GCP asset" : Describe(gcpError));
+                InvokeHook(postprocess, step, buildReport);
+                Environment.SetEnvironmentVariable(sampleVar, null);
+                Exception noRate = InvokeHook(preprocess, step, buildReport);
+                Record("buildStep.gcpNoRateStopsCollection", noRate == null && File.Exists(configPath) &&
+                    File.ReadAllText(configPath) == expected.Replace("10000}", "0}"), "missing rate must mean zero");
+                InvokeHook(postprocess, step, buildReport);
+                Environment.SetEnvironmentVariable(optionalVariable, "1");
+                foreach (string bad in new[] { ingestVar, buildVar, sampleVar })
+                {
+                    string prior = Environment.GetEnvironmentVariable(bad);
+                    Environment.SetEnvironmentVariable(bad, bad == ingestVar ? summaryUrl + "?bad=1" : bad == buildVar ? "0" : "10001");
+                    Exception invalid = InvokeHook(preprocess, step, buildReport);
+                    Record("buildStep.reject." + bad, invalid != null && NameOf(invalid) == "BuildFailedException" &&
+                        CountResidue(assetsFolder, resourceName) == 0, "invalid GCP setting must stop even an optional build");
+                    Environment.SetEnvironmentVariable(bad, prior);
+                }
+            }
+            finally
+            {
+                ClearBuildEnvironment(ingestVar, buildVar, sampleVar, optionalVariable);
+                Environment.SetEnvironmentVariable(relBackendVar, "local");
+                InvokeHook(postprocess, step, buildReport);
+            }
+
             // 개발 빌드는 LOGKIT_RELEASE_BACKEND=local 이 있어도 기존 LogKit 개발 설정을 유지
             EditorUserBuildSettings.development = true;
             Exception devUnaffected = InvokeHook(preprocess, step, buildReport);

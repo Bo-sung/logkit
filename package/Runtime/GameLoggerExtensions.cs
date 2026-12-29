@@ -9,7 +9,8 @@ namespace LogKit
         LogKit = 0,
         PostHog = 1,
         Disabled = 2,
-        Local = 3
+        Local = 3,
+        Gcp = 4
     }
 
     public struct LogKitStatusSnapshot

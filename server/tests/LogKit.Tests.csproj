@@ -22,6 +22,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../LogServer.csproj" />
+    <Compile Include="../../package/Runtime/GcpSummaryClient.cs" Link="Sdk/GcpSummaryClient.cs" />
   </ItemGroup>
 
   <ItemGroup>

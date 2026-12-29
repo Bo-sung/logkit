@@ -1,8 +1,8 @@
 {
   "name": "com.team.logkit",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "displayName": "LogKit",
-  "description": "개발/에디터 빌드용 LogKit 로그 수집·지표·진단 창과 Steam 릴리스 빌드용 Local 로컬 전용 진단·PostHog 배치 전송 패키지.",
+  "description": "Unity용 LogKit 로컬 진단, 사내 서버, PostHog 및 동의 기반 GCP 세션 요약 전송 패키지.",
   "unity": "6000.0",
   "dependencies": {}
 }
