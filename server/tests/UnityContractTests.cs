@@ -40,7 +40,7 @@ public sealed class UnityContractTests
     private const string ProbeFile = "BuildFailureProbe.cs";
 
     /// <summary>드라이버가 항목을 하나도 실행하지 않고 끝나는 사고를 잡기 위한 최소 검사 수.</summary>
-    private const int MinimumDriverChecks = 95;
+    private const int MinimumDriverChecks = 99;
 
     private const int DefaultTimeoutSeconds = 1500;
 

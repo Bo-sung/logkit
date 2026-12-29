@@ -1,6 +1,6 @@
 {
   "name": "com.team.logkit",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "displayName": "LogKit",
   "description": "Unity용 LogKit 로컬 진단, 사내 서버, PostHog 및 동의 기반 GCP 세션 요약 전송 패키지.",
   "unity": "6000.0",

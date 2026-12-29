@@ -99,7 +99,7 @@ namespace LogKit
         private static volatile bool _quitting;
         // Survives scene changes and accidental logger recreation. Never inherit PostHog consent.
         private static volatile GcpSummaryClient _gcp;
-        private static volatile bool _gcpRelease;
+        private static volatile bool _gcpBuild;
 
         private static readonly object _configLock = new object();
         private static Overrides _overrides;
@@ -220,10 +220,10 @@ namespace LogKit
             {
                 _gcp?.SetConsent(null);
                 _gcp = null;
-#if LOGKIT_GCP_RELEASE && !UNITY_EDITOR && !DEVELOPMENT_BUILD
-                _gcpRelease = true;
+#if !UNITY_EDITOR && (LOGKIT_GCP_RELEASE || LOGKIT_GCP_DEVELOPMENT)
+                _gcpBuild = true;
 #else
-                _gcpRelease = false;
+                _gcpBuild = false;
 #endif
                 _instance = null;
                 _quitting = false;
@@ -246,10 +246,10 @@ namespace LogKit
                 GameLogger logger = _instance;
                 if (!ReferenceEquals(logger, null))
                     return logger._activeBackend;
+                if (_gcpBuild) return _gcp == null ? TelemetryBackend.Disabled : TelemetryBackend.Gcp;
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
                 return TelemetryBackend.LogKit;
 #else
-                if (_gcpRelease) return _gcp == null ? TelemetryBackend.Disabled : TelemetryBackend.Gcp;
                 TelemetryBackend? configured;
                 lock (_configLock)
                 {
@@ -269,7 +269,7 @@ namespace LogKit
         {
             get
             {
-                if (_gcpRelease) return _gcp?.Consent != null;
+                if (_gcpBuild) return _gcp?.Consent != null;
                 if (_telemetryEnabledOverride.HasValue)
                     return true;
                 try
@@ -291,7 +291,7 @@ namespace LogKit
         {
             get
             {
-                if (_gcpRelease) return _gcp?.Consent == true;
+                if (_gcpBuild) return _gcp?.Consent == true;
                 GameLogger logger = _instance;
                 bool requireConsent;
                 if (!ReferenceEquals(logger, null))
@@ -332,7 +332,7 @@ namespace LogKit
         /// </summary>
         public static void SetTelemetryEnabled(bool enabled)
         {
-            if (_gcpRelease)
+            if (_gcpBuild)
             {
                 // Existing general opt-ins must never grant a new purpose.
                 if (!enabled) _gcp?.SetConsent(false);
@@ -379,7 +379,7 @@ namespace LogKit
         /// <summary>저장된 동의 선택과 익명 ID를 초기화한다(첫 실행 동의 팝업 QA 테스트용).</summary>
         public static void ResetConsent()
         {
-            if (_gcpRelease)
+            if (_gcpBuild)
             {
                 _gcp?.SetConsent(null);
                 return;
@@ -600,7 +600,7 @@ namespace LogKit
         /// </summary>
         public static bool SetGcpConsent(bool granted)
         {
-#if !UNITY_EDITOR && !DEVELOPMENT_BUILD
+#if !UNITY_EDITOR
             if (granted && !_quitting) EnsureInstance();
             if (_gcp != null && (!granted || !_quitting)) return _gcp.SetConsent(granted);
 #endif
@@ -780,15 +780,17 @@ namespace LogKit
         private void ApplyBuildConfig()
         {
             LogKitBuildConfig config = LogKitBuildConfig.Load();
-#if !UNITY_EDITOR && !DEVELOPMENT_BUILD
-            if (_gcpRelease || string.Equals(config?.releaseBackend, "gcp", StringComparison.OrdinalIgnoreCase))
+#if !UNITY_EDITOR
+            // A missing or mismatched GCP asset must never enable the normal development uploader.
+            string selector = Debug.isDebugBuild ? config?.developmentBackend : config?.releaseBackend;
+            if (_gcpBuild || string.Equals(selector, "gcp", StringComparison.OrdinalIgnoreCase))
             {
-                _gcpRelease = true;
+                _gcpBuild = true;
                 _uploadEnabled = false;
                 _backendSource = ConfigSource.BuildConfig;
                 _releaseBackendExplicit = true;
                 _releaseBackend = TelemetryBackend.Disabled;
-                if (config != null && config.releaseBackend == "gcp" &&
+                if (config != null && selector == "gcp" &&
                     GcpSummaryClient.IsValidEndpoint(config.gcpIngestUrl) &&
                     config.gcpBuildNo > 0 && config.gcpBuildNo <= 999999999 &&
                     config.gcpSampleBps >= 0 && config.gcpSampleBps <= 10000)
@@ -861,12 +863,12 @@ namespace LogKit
 
         private TelemetryBackend ResolveActiveBackend()
         {
+            if (_gcpBuild)
+                return _gcp != null && _releaseBackend == TelemetryBackend.Gcp ? TelemetryBackend.Gcp : TelemetryBackend.Disabled;
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
             return TelemetryBackend.LogKit;
 #else
-            if (_gcpRelease || _releaseBackend == TelemetryBackend.Gcp)
-                return _gcp != null && _releaseBackend == TelemetryBackend.Gcp ? TelemetryBackend.Gcp : TelemetryBackend.Disabled;
-            if (_releaseBackend == TelemetryBackend.Disabled)
+            if (_releaseBackend == TelemetryBackend.Gcp || _releaseBackend == TelemetryBackend.Disabled)
                 return TelemetryBackend.Disabled;
             // Local 모드는 외부 전송이 0바이트인 순수 로컬 진단 모드이므로 외부 텔레메트리 동의 상태와 무관하게 동작한다.
             if (_releaseBackend == TelemetryBackend.Local)
@@ -888,7 +890,7 @@ namespace LogKit
         {
             lock (_stateLock)
             {
-                if (_gcpRelease || !_bootstrapped || _quitFlushTriggered || _activeBackend != TelemetryBackend.Disabled)
+                if (_gcpBuild || !_bootstrapped || _quitFlushTriggered || _activeBackend != TelemetryBackend.Disabled)
                     return;
                 if (_releaseBackend != TelemetryBackend.PostHog || string.IsNullOrWhiteSpace(_posthogApiKey))
                     return;
@@ -971,7 +973,7 @@ namespace LogKit
         /// </summary>
         public static void Track(string eventName, object properties = null)
         {
-            if (_gcpRelease || string.IsNullOrWhiteSpace(eventName))
+            if (_gcpBuild || string.IsNullOrWhiteSpace(eventName))
                 return;
 
             string json = string.Empty;
@@ -995,7 +997,7 @@ namespace LogKit
         /// </summary>
         public static void TrackJson(string eventName, string propertiesJson)
         {
-            if (_gcpRelease || string.IsNullOrWhiteSpace(eventName) || _quitting)
+            if (_gcpBuild || string.IsNullOrWhiteSpace(eventName) || _quitting)
                 return;
 
             GameLogger logger = _instance;
@@ -1064,7 +1066,7 @@ namespace LogKit
         {
             lock (_configLock)
             {
-                if (_gcpRelease && _gcp != null)
+                if (_gcpBuild && _gcp != null)
                 {
                     var state = _gcp.Snapshot();
                     return new LogKitStatusSnapshot
@@ -1184,7 +1186,7 @@ namespace LogKit
 
         private static GameLogger GetMetricLogger(string key, long count, double value)
         {
-            if (_gcpRelease) return null;
+            if (_gcpBuild) return null;
             GameLogger logger = _instance;
             if (!ReferenceEquals(logger, null)) return logger;
             lock (_configLock)
@@ -1240,7 +1242,7 @@ namespace LogKit
 
         void Update()
         {
-            if (_gcpRelease) return;
+            if (_gcpBuild) return;
             Scene activeScene = SceneManager.GetActiveScene();
             if (activeScene.IsValid())
                 _currentSceneName = activeScene.name;
@@ -1420,7 +1422,7 @@ namespace LogKit
 #endif
                 ApplyBuildConfig();
                 _activeBackend = ResolveActiveBackend();
-                if (_gcpRelease) _preInitMetrics.Clear();
+                if (_gcpBuild) _preInitMetrics.Clear();
 
                 foreach (var pair in _preInitMetrics) _metrics[pair.Key] = pair.Value;
                 if (_preInitMetrics.Count != 0) _metricsDirty = 1;
@@ -1596,7 +1598,7 @@ namespace LogKit
 
         private static void CaptureUnityLog(string condition, string stackTrace, LogType type)
         {
-            if (_gcpRelease) return;
+            if (_gcpBuild) return;
             GameLogger logger = _instance;
             if (_quitting)
                 return;
@@ -1684,7 +1686,7 @@ namespace LogKit
         /// </summary>
         private static void Submit(LogEntry entry, bool unity)
         {
-            if (_gcpRelease) return;
+            if (_gcpBuild) return;
             GameLogger logger = _instance;
             if (ReferenceEquals(logger, null))
             {
@@ -1877,7 +1879,7 @@ namespace LogKit
                 return;
             _quitFlushTriggered = true;
 
-            if (_gcpRelease)
+            if (_gcpBuild)
             {
                 if (_uploadOnQuit) _gcp?.Submit();
                 return;

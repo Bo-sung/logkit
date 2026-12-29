@@ -25,6 +25,7 @@ namespace LogKit.EditorTools
         public const string PostHogApiKeyVariable = "LOGKIT_POSTHOG_API_KEY";
         public const string PostHogHostVariable = "LOGKIT_POSTHOG_HOST";
         public const string DevelopmentUploadVariable = "LOGKIT_DEVELOPMENT_UPLOAD";
+        public const string DevelopmentGcpMode = "gcp";
         public const string ReleaseBackendVariable = "LOGKIT_RELEASE_BACKEND";
         public const string GcpIngestUrlVariable = "LOGKIT_GCP_INGEST_URL";
         public const string GcpBuildNoVariable = "LOGKIT_GCP_BUILD_NO";
@@ -39,6 +40,16 @@ namespace LogKit.EditorTools
             public int gcpBuildNo;
             public int gcpSampleBps;
         }
+
+        [Serializable]
+        private sealed class DevelopmentGcpAsset
+        {
+            public string developmentBackend = DevelopmentGcpMode;
+            public string gcpIngestUrl;
+            public int gcpBuildNo;
+            public int gcpSampleBps;
+        }
+
         public const string LocalRetentionDaysVariable = "LOGKIT_LOCAL_RETENTION_DAYS";
         public const string LocalMaxSizeMbVariable = "LOGKIT_LOCAL_MAX_SIZE_MB";
 
@@ -74,8 +85,14 @@ namespace LogKit.EditorTools
             CleanupConfigAsset();
 
             bool isDevelopment = IsDevelopmentBuild(report);
-            if (isDevelopment && string.Equals(Environment.GetEnvironmentVariable(DevelopmentUploadVariable),
-                "disabled", StringComparison.OrdinalIgnoreCase))
+            string devUpload = (Environment.GetEnvironmentVariable(DevelopmentUploadVariable) ?? "").Trim();
+            string releaseBackend = (Environment.GetEnvironmentVariable(ReleaseBackendVariable) ?? string.Empty).Trim().ToLowerInvariant();
+            if (isDevelopment ? string.Equals(devUpload, DevelopmentGcpMode, StringComparison.OrdinalIgnoreCase) : releaseBackend == "gcp")
+            {
+                WriteGcpConfig(isDevelopment);
+                return;
+            }
+            if (isDevelopment && string.Equals(devUpload, "disabled", StringComparison.OrdinalIgnoreCase))
             {
                 // Before local credential fallback: a developer machine must not re-enable CI uploads.
                 SetPendingCleanup(true);
@@ -84,12 +101,6 @@ namespace LogKit.EditorTools
                 return;
             }
             bool allowLocalhost = Environment.GetEnvironmentVariable(AllowLocalhostVariable) == "1";
-            string releaseBackend = (Environment.GetEnvironmentVariable(ReleaseBackendVariable) ?? string.Empty).Trim().ToLowerInvariant();
-            if (!isDevelopment && releaseBackend == "gcp")
-            {
-                WriteGcpConfig();
-                return;
-            }
             string posthogKey = (Environment.GetEnvironmentVariable(PostHogApiKeyVariable) ?? string.Empty).Trim();
             string posthogHost = (Environment.GetEnvironmentVariable(PostHogHostVariable) ?? string.Empty).Trim();
             string url = (Environment.GetEnvironmentVariable(ServerUrlVariable) ?? string.Empty).Trim();
@@ -264,7 +275,7 @@ namespace LogKit.EditorTools
             Debug.Log("[LogKit] 빌드 설정을 넣었습니다: 서버 " + uri.Host + ":" + uri.Port + ", 업로드 키 " + key.Length + "자");
         }
 
-        private static void WriteGcpConfig()
+        private static void WriteGcpConfig(bool isDevelopment)
         {
             // Never read developer settings or optional-build switches for this backend.
             string url = (Environment.GetEnvironmentVariable(GcpIngestUrlVariable) ?? "").Trim();
@@ -277,7 +288,10 @@ namespace LogKit.EditorTools
             if (!GcpSummaryClient.TryParseSampleRate(rate, out int bps))
                 throw new BuildFailedException("[LogKit] LOGKIT_GCP_SAMPLE_BPS must be an integer in 0..10000.");
             SetPendingCleanup(true);
-            WriteBuildConfigAsset(new GcpAsset { gcpIngestUrl = url, gcpBuildNo = build, gcpSampleBps = bps });
+            if (isDevelopment)
+                WriteBuildConfigAsset(new DevelopmentGcpAsset { gcpIngestUrl = url, gcpBuildNo = build, gcpSampleBps = bps });
+            else
+                WriteBuildConfigAsset(new GcpAsset { gcpIngestUrl = url, gcpBuildNo = build, gcpSampleBps = bps });
             Debug.Log("[LogKit] GCP summary only, build=" + build + ", sample_bps=" + bps + ". No player credentials.");
         }
 

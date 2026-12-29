@@ -17,6 +17,7 @@ namespace LogKit
         public string serverUrl;
         public string uploadKey;
         public string releaseBackend;
+        public string developmentBackend;
         public string gcpIngestUrl;
         public int gcpBuildNo;
         public int gcpSampleBps;

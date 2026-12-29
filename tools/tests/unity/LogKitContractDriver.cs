@@ -1000,6 +1000,41 @@ public static class LogKitContractDriver
                 Record("buildStep.gcpOnlyPublicConfig", gcpError == null && File.Exists(configPath) &&
                     File.ReadAllText(configPath) == expected, gcpError == null ? "unexpected GCP asset" : Describe(gcpError));
                 InvokeHook(postprocess, step, buildReport);
+
+                EditorUserBuildSettings.development = true;
+                Environment.SetEnvironmentVariable(devUploadVar, "enabled");
+                Exception ordinaryDev = InvokeHook(preprocess, step, buildReport);
+                object ordinaryConfig = File.Exists(configPath) ? JsonUtility.FromJson(File.ReadAllText(configPath), configType) : null;
+                Record("buildStep.releaseGcpDoesNotSelectDevelopmentGcp", ordinaryDev == null && ordinaryConfig != null &&
+                    ReadStringField(ordinaryConfig, "uploadKey") == _probeKey &&
+                    string.IsNullOrEmpty(ReadStringField(ordinaryConfig, "gcpIngestUrl")), "development must keep its own choice");
+                InvokeHook(postprocess, step, buildReport);
+
+                Environment.SetEnvironmentVariable(relBackendVar, "posthog");
+                Environment.SetEnvironmentVariable(devUploadVar, "gcp");
+                Exception devGcp = InvokeHook(preprocess, step, buildReport);
+                string devExpected = expected.Replace("releaseBackend", "developmentBackend");
+                Record("buildStep.developmentGcpOnlyPublicConfig", devGcp == null && File.Exists(configPath) &&
+                    File.ReadAllText(configPath) == devExpected, devGcp == null ? "unexpected dev asset" : Describe(devGcp));
+                InvokeHook(postprocess, step, buildReport);
+                Environment.SetEnvironmentVariable(buildVar, "0");
+                Environment.SetEnvironmentVariable(optionalVariable, "1");
+                Exception devInvalid = InvokeHook(preprocess, step, buildReport);
+                Record("buildStep.developmentGcpRejectsInvalidBuild", devInvalid != null &&
+                    NameOf(devInvalid) == "BuildFailedException" && CountResidue(assetsFolder, resourceName) == 0,
+                    "invalid dev settings must stop without fallback");
+                Environment.SetEnvironmentVariable(optionalVariable, null);
+                Environment.SetEnvironmentVariable(buildVar, "990001");
+                EditorUserBuildSettings.development = false;
+                Environment.SetEnvironmentVariable(relBackendVar, "disabled");
+                Exception otherRelease = InvokeHook(preprocess, step, buildReport);
+                object otherConfig = File.Exists(configPath) ? JsonUtility.FromJson(File.ReadAllText(configPath), configType) : null;
+                Record("buildStep.developmentGcpDoesNotSelectReleaseGcp", otherRelease == null && otherConfig != null &&
+                    ReadStringField(otherConfig, "releaseBackend") == "disabled" &&
+                    string.IsNullOrEmpty(ReadStringField(otherConfig, "gcpIngestUrl")), "release must keep its own choice");
+                InvokeHook(postprocess, step, buildReport);
+                Environment.SetEnvironmentVariable(devUploadVar, previousDevUpload);
+                Environment.SetEnvironmentVariable(relBackendVar, "gcp");
                 Environment.SetEnvironmentVariable(sampleVar, null);
                 Exception noRate = InvokeHook(preprocess, step, buildReport);
                 Record("buildStep.gcpNoRateStopsCollection", noRate == null && File.Exists(configPath) &&
@@ -1019,6 +1054,7 @@ public static class LogKitContractDriver
             finally
             {
                 ClearBuildEnvironment(ingestVar, buildVar, sampleVar, optionalVariable);
+                Environment.SetEnvironmentVariable(devUploadVar, previousDevUpload);
                 Environment.SetEnvironmentVariable(relBackendVar, "local");
                 InvokeHook(postprocess, step, buildReport);
             }
